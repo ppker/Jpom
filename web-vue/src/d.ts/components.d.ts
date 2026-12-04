@@ -1,13 +1,3 @@
-///
-/// Copyright (c) 2019 Of Him Code Technology Studio
-/// Jpom is licensed under Mulan PSL v2.
-/// You can use this software according to the terms and conditions of the Mulan PSL v2.
-/// You may obtain a copy of Mulan PSL v2 at:
-/// 			http://license.coscl.org.cn/MulanPSL2
-/// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-/// See the Mulan PSL v2 for more details.
-///
-
 /* eslint-disable */
 /* prettier-ignore */
 // @ts-nocheck
@@ -32,6 +22,7 @@ declare module 'vue' {
     ACollapse: typeof import('ant-design-vue/es')['Collapse']
     ACollapsePanel: typeof import('ant-design-vue/es')['CollapsePanel']
     AConfigProvider: typeof import('ant-design-vue/es')['ConfigProvider']
+    AdaptiveForm: typeof import('./../components/adaptiveForm/index.vue')['default']
     ADescriptions: typeof import('ant-design-vue/es')['Descriptions']
     ADescriptionsItem: typeof import('ant-design-vue/es')['DescriptionsItem']
     ADirectoryTree: typeof import('ant-design-vue/es')['DirectoryTree']
@@ -150,7 +141,9 @@ declare module 'vue' {
     LoginOutlined: typeof import('@ant-design/icons-vue')['LoginOutlined']
     LogoutOutlined: typeof import('@ant-design/icons-vue')['LogoutOutlined']
     LogView: typeof import('./../components/logView/index.vue')['default']
+    MenuFoldOutlined: typeof import('@ant-design/icons-vue')['MenuFoldOutlined']
     MenuOutlined: typeof import('@ant-design/icons-vue')['MenuOutlined']
+    MenuUnfoldOutlined: typeof import('@ant-design/icons-vue')['MenuUnfoldOutlined']
     MessageOutlined: typeof import('@ant-design/icons-vue')['MessageOutlined']
     MinusCircleOutlined: typeof import('@ant-design/icons-vue')['MinusCircleOutlined']
     MoreOutlined: typeof import('@ant-design/icons-vue')['MoreOutlined']
@@ -184,6 +177,7 @@ declare module 'vue' {
     TagOutlined: typeof import('@ant-design/icons-vue')['TagOutlined']
     TagsOutlined: typeof import('@ant-design/icons-vue')['TagsOutlined']
     Terminal: typeof import('./../components/terminal/index.vue')['default']
+    TriggerUrlDialog: typeof import('./../components/trigger-url-dialog.vue')['default']
     UnorderedListOutlined: typeof import('@ant-design/icons-vue')['UnorderedListOutlined']
     Upgrade: typeof import('./../components/upgrade/index.vue')['default']
     UploadOutlined: typeof import('@ant-design/icons-vue')['UploadOutlined']

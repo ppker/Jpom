@@ -1,12 +1,12 @@
-///
-/// Copyright (c) 2019 Of Him Code Technology Studio
-/// Jpom is licensed under Mulan PSL v2.
-/// You can use this software according to the terms and conditions of the Mulan PSL v2.
-/// You may obtain a copy of Mulan PSL v2 at:
-/// 			http://license.coscl.org.cn/MulanPSL2
-/// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-/// See the Mulan PSL v2 for more details.
-///
+/*
+ * Copyright (c) 2019 Of Him Code Technology Studio
+ * Jpom is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * 			http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
 
 /**
  * 路由菜单
@@ -19,8 +19,13 @@ const routeMenuMap: Record<string, string> = {
   dockerList: '/docker/list',
   dockerSwarm: '/docker/swarm',
   sshList: '/ssh',
+  sshProjectList: '/ssh-project',
+  pipelineList: '/pipeline/list',
+  ftpList: '/ftp',
   commandList: '/ssh/command',
   commandLogList: '/ssh/command-log',
+  sshSessionList: '/ssh/session-list',
+  sshTunnelList: '/ssh/tunnel',
   outgivingList: '/dispatch/list',
   outgivingLog: '/dispatch/log',
   logRead: '/dispatch/log-read',
@@ -55,6 +60,7 @@ const routeMenuMap: Record<string, string> = {
   globalEnv: '/system/global-env',
   machine_node_info: '/system/assets/machine-list',
   machine_ssh_info: '/system/assets/ssh-list',
+  machine_ftp_info: '/system/assets/ftp-list',
   machine_docker_info: '/system/assets/docker-list',
   global_repository: '/system/assets/repository-list',
   script_library: '/system/assets/script-library',

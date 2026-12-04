@@ -12,6 +12,8 @@ package org.dromara.jpom.socket;
 import cn.hutool.core.convert.Convert;
 import cn.hutool.core.exceptions.ExceptionUtil;
 import cn.hutool.core.io.FileUtil;
+import cn.hutool.core.map.SafeConcurrentHashMap;
+import cn.hutool.core.util.CharsetUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.keepbx.jpom.model.JsonMessage;
 import com.alibaba.fastjson2.JSONObject;
@@ -25,8 +27,11 @@ import org.dromara.jpom.configuration.AgentConfig;
 import org.dromara.jpom.model.RunMode;
 import org.dromara.jpom.model.data.DslYmlDto;
 import org.dromara.jpom.model.data.NodeProjectInfoModel;
+import org.dromara.jpom.model.data.ProjectLogFileItem;
+import org.dromara.jpom.service.log.ProjectLogFileService;
 import org.dromara.jpom.service.manage.ProjectInfoService;
 import org.dromara.jpom.util.FileSearchUtil;
+import org.dromara.jpom.util.FileUtils;
 import org.dromara.jpom.util.SocketSessionUtil;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -36,6 +41,7 @@ import javax.websocket.server.ServerEndpoint;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.util.Map;
 
 /**
  * 插件端,控制台socket
@@ -50,13 +56,20 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
 
     private static ProjectInfoService projectInfoService;
     private static ProjectCommander projectCommander;
+    private static ProjectLogFileService projectLogFileService;
+    /**
+     * 会话当前监听的文件，用于切换日志文件时先摘除旧监听，避免一个会话长期挂着多个 Tailer
+     */
+    private static final Map<String, File> CACHE_FILE = new SafeConcurrentHashMap<>();
 
     @Autowired
     public void init(ProjectInfoService projectInfoService,
                      AgentConfig agentConfig,
-                     ProjectCommander projectCommander) {
+                     ProjectCommander projectCommander,
+                     ProjectLogFileService projectLogFileService) {
         AgentWebSocketConsoleHandle.projectInfoService = projectInfoService;
         AgentWebSocketConsoleHandle.projectCommander = projectCommander;
+        AgentWebSocketConsoleHandle.projectLogFileService = projectLogFileService;
         setAgentAuthorize(agentConfig.getAuthorize());
     }
 
@@ -67,7 +80,13 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
             if (super.checkAuthorize(session)) {
                 return;
             }
+            // 控制台前端会每 5s 发送一次 heart；设置空闲超时，异常断开（未收到 close 帧）时
+            // 由容器回收会话，避免半开会话与文件监听器长期占用内存
+            session.setMaxIdleTimeout(180_000L);
             String projectId = super.getParameters(session, "projectId");
+            // 连接期记住 projectId：消息体里的 projectId 是前端自己带的，第三方客户端/老版本前端可能不带，
+            // 缺省时回退到连接期参数，避免「连接成功但每条指令都报没有对应项目」（BUGS B-029）
+            session.getUserProperties().put("projectId", projectId);
             // 判断项目
             if (!Const.SYSTEM_ID.equals(projectId)) {
                 NodeProjectInfoModel nodeProjectInfoModel = this.checkProject(projectId, session);
@@ -129,6 +148,10 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
                 return;
             }
             String projectId = json.getString("projectId");
+            if (StrUtil.isEmpty(projectId)) {
+                // 兼容不带 projectId 的指令：回退到连接期参数（BUGS B-029）
+                projectId = (String) session.getUserProperties().get("projectId");
+            }
             NodeProjectInfoModel nodeProjectInfoModel = this.checkProject(projectId, session);
             if (nodeProjectInfoModel == null) {
                 return;
@@ -237,10 +260,9 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
      */
     private JsonMessage<Object> searchLog(Session session, NodeProjectInfoModel nodeProjectInfoModel, JSONObject reqJson) {
         //
-        String fileName = reqJson.getString("logFile");
-        File libFile = projectInfoService.resolveLibFile(nodeProjectInfoModel);
-        File file = FileUtil.file(libFile, fileName);
-        if (!FileUtil.isFile(file)) {
+        ProjectLogFileItem logFile = this.resolveLogFile(nodeProjectInfoModel, reqJson);
+        File file = logFile == null ? null : FileUtil.file(logFile.getPath());
+        if (file == null || !FileUtil.isFile(file)) {
             return new JsonMessage<>(404, I18nMessageUtil.get("i18n.file_not_found.d952"));
         }
         I18nThreadUtil.execute(() -> {
@@ -252,7 +274,7 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
                 int afterCount = reqJson.getIntValue("afterCount");
                 String keyword = reqJson.getString("keyword");
                 NodeProjectInfoModel originalModel = projectInfoService.resolveModel(nodeProjectInfoModel);
-                Charset charset = projectInfoService.resolveLogCharset(nodeProjectInfoModel, originalModel);
+                Charset charset = CharsetUtil.parse(logFile.getCharset(), projectInfoService.resolveLogCharset(nodeProjectInfoModel, originalModel));
                 //BaseFileTailWatcher.detectorCharset(file);
                 String resultMsg = FileSearchUtil.searchList(file, charset, keyword, beforeCount, afterCount, head, tail, first, objects -> {
                     try {
@@ -274,22 +296,66 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
         return null;
     }
 
-    private void showLog(Session session, NodeProjectInfoModel nodeProjectInfoModel, JSONObject reqJson) throws IOException {
-        //        日志文件路径
+    /**
+     * 解析要查看/搜索的日志文件
+     * <p>
+     * 支持三种来源：项目配置的日志文件（只回传标识 logKey，路径由插件端解析）、
+     * 项目目录内的文件（fileName/logFile，限制在项目目录内避免路径穿越）、
+     * 默认的项目控制台日志。
+     *
+     * @param nodeProjectInfoModel 项目
+     * @param reqJson              请求参数
+     * @return 日志文件信息，未找到返回 null
+     */
+    private ProjectLogFileItem resolveLogFile(NodeProjectInfoModel nodeProjectInfoModel, JSONObject reqJson) {
+        String logKey = reqJson.getString("logKey");
+        if (StrUtil.isNotEmpty(logKey)) {
+            return projectLogFileService.resolve(nodeProjectInfoModel, logKey);
+        }
         String fileName = reqJson.getString("fileName");
+        if (StrUtil.isEmpty(fileName)) {
+            fileName = reqJson.getString("logFile");
+        }
+        NodeProjectInfoModel originalModel = projectInfoService.resolveModel(nodeProjectInfoModel);
         File file;
         if (StrUtil.isEmpty(fileName)) {
             file = projectInfoService.resolveAbsoluteLogFile(nodeProjectInfoModel);
         } else {
             File libFile = projectInfoService.resolveLibFile(nodeProjectInfoModel);
-            file = FileUtil.file(libFile, fileName);
+            // 客户端可控日志文件名，限制在项目目录内，避免路径穿越
+            file = FileUtils.resolveSubFile(libFile, fileName);
         }
+        if (file == null) {
+            return null;
+        }
+        Charset charset = projectInfoService.resolveLogCharset(nodeProjectInfoModel, originalModel);
+        ProjectLogFileItem logFile = new ProjectLogFileItem();
+        logFile.setPath(FileUtil.getAbsolutePath(file));
+        logFile.setCharset(charset.name());
+        logFile.setExists(FileUtil.isFile(file));
+        return logFile;
+    }
+
+    private void showLog(Session session, NodeProjectInfoModel nodeProjectInfoModel, JSONObject reqJson) throws IOException {
+        ProjectLogFileItem logFile = this.resolveLogFile(nodeProjectInfoModel, reqJson);
+        if (logFile == null) {
+            SocketSessionUtil.send(session, I18nMessageUtil.get("i18n.file_not_found.d952"));
+            return;
+        }
+        File file = FileUtil.file(logFile.getPath());
         try {
+            File oldFile = CACHE_FILE.get(session.getId());
+            if (oldFile != null && !oldFile.equals(file)) {
+                // 切换日志文件时先离线上一个监听，避免同一会话同时挂多个 Tailer
+                AgentFileTailWatcher.offlineFile(oldFile, session);
+            }
             NodeProjectInfoModel originalModel = projectInfoService.resolveModel(nodeProjectInfoModel);
-            Charset charset = projectInfoService.resolveLogCharset(nodeProjectInfoModel, originalModel);
+            Charset charset = CharsetUtil.parse(logFile.getCharset(), projectInfoService.resolveLogCharset(nodeProjectInfoModel, originalModel));
             boolean watcher = AgentFileTailWatcher.addWatcher(file, charset, session);
             if (!watcher) {
                 SocketSessionUtil.send(session, I18nMessageUtil.get("i18n.listen_file_failed_may_not_exist.fd56"));
+            } else {
+                CACHE_FILE.put(session.getId(), file);
             }
         } catch (Exception io) {
             log.error(I18nMessageUtil.get("i18n.listen_log_changes.9081"), io);
@@ -300,13 +366,18 @@ public class AgentWebSocketConsoleHandle extends BaseAgentWebSocketHandle {
     @Override
     @OnClose
     public void onClose(Session session, CloseReason closeReason) {
+        // super.onClose() 已统一清理 AgentFileTailWatcher/USER 缓存
         super.onClose(session, closeReason);
-        AgentFileTailWatcher.offline(session);
+        CACHE_FILE.remove(session.getId());
     }
 
     @OnError
     @Override
     public void onError(Session session, Throwable thr) {
-        super.onError(session, thr);
+        try {
+            super.onError(session, thr);
+        } finally {
+            CACHE_FILE.remove(session.getId());
+        }
     }
 }

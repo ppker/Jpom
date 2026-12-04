@@ -20,6 +20,7 @@ import cn.hutool.core.thread.ThreadUtil;
 import cn.hutool.core.util.*;
 import cn.hutool.db.Entity;
 import cn.hutool.db.Page;
+import cn.hutool.db.sql.Condition;
 import cn.hutool.db.sql.Direction;
 import cn.hutool.db.sql.Order;
 import cn.hutool.extra.servlet.ServletUtil;
@@ -41,7 +42,9 @@ import org.springframework.util.Assert;
 import javax.servlet.http.HttpServletRequest;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -54,9 +57,6 @@ import java.util.stream.Stream;
 @Slf4j
 public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonService<T> {
 
-    @Autowired
-    @Lazy
-    private DbExtConfig extConfig;
     /**
      * 旧版本分组
      */
@@ -74,6 +74,11 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
         new Order("id", Direction.DESC)
     };
 
+    /**
+     * 允许作为查询/排序字段的标识符（请求参数名会作为数据库字段名使用，必须限制字符集）
+     */
+    private static final Pattern SAFE_FIELD_PATTERN = Pattern.compile("[A-Za-z0-9_]+");
+
     public BaseDbService() {
         super();
         this.canGroup = ReflectUtil.hasField(this.tClass, "group");
@@ -82,6 +87,15 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
 
     public boolean isCanGroup() {
         return canGroup;
+    }
+
+    /**
+     * 是否使用新版本分组字段（{@code groupName}）
+     *
+     * @return true 表示模型里存在 groupName 字段（含父类字段）
+     */
+    public boolean isCanGroupName() {
+        return canGroupName;
     }
 
     /**
@@ -102,7 +116,9 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return list
      */
     public List<String> listGroupName() {
-        String sql = "select groupName from " + this.getTableName() + " group by groupName";
+        String group = DialectUtil.wrapField("groupName");
+        String sql = String.format("select %s from %s group by %s", group, getTableName(), group);
+        //String sql = "select groupName from " + this.getTableName() + " group by groupName";
         return this.listGroupByName(sql, "groupName");
     }
 
@@ -133,13 +149,46 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
 
 
     /**
-     * 恢复字段
+     * 恢复字段（旧版本分组字段 {@code group}）
+     * <p>
+     * 启动时由 {@code DataInitEvent} 对所有「类里有 group 字段」的表调用一次：把 null/空串分组修复为默认分组，
+     * 保证「空分组」不会长期留在库里（分组是虚拟逻辑分组，空值既不是分组也没有展示意义）。
+     * </p>
      */
     public void repairGroupFiled() {
         Assert.state(this.canGroup, I18nMessageUtil.get("i18n.data_table_not_supported_for_grouping.6678"));
-        String group = DialectUtil.wrapField("group");
-        String sql = String.format("update %s set %s =? where %s is null or %s = ''", getTableName(), group, group, group);
+        String sql = buildRepairGroupSql(getTableName(), "group", DialectUtil::wrapField);
         super.execute(sql, Const.DEFAULT_GROUP_NAME.get());
+    }
+
+    /**
+     * 恢复字段（新版本分组字段 {@code groupName}）
+     * <p>
+     * 与 {@link #repairGroupFiled()} 同一套规则，只是字段名不同：机器资产、流水线等把分组字段改名为
+     * {@code groupName} 之后，启动时的空分组修复必须跟着覆盖，否则老数据里的空分组永远不会被归一。
+     * </p>
+     */
+    public void repairGroupNameFiled() {
+        Assert.state(this.canGroupName, I18nMessageUtil.get("i18n.data_table_not_supported_for_grouping.6678"));
+        String sql = buildRepairGroupSql(getTableName(), "groupName", DialectUtil::wrapField);
+        super.execute(sql, Const.DEFAULT_GROUP_NAME.get());
+    }
+
+    /**
+     * 构造「把空分组修复为默认分组」的 SQL
+     * <p>
+     * 独立成静态包级方法是为了让单元测试直接断言产物：{@code is null} 与 {@code = ''} 两个条件缺一不可
+     * （只判空串会漏掉 NULL，只判 NULL 会漏掉空串）；字段包裹器由调用方注入，避免单测依赖数据库方言。
+     * </p>
+     *
+     * @param tableName    表名
+     * @param fieldName    分组字段名
+     * @param fieldWrapper 字段包裹器（生产为 {@link DialectUtil#wrapField(String)}）
+     * @return 更新 SQL
+     */
+    static String buildRepairGroupSql(String tableName, String fieldName, Function<String, String> fieldWrapper) {
+        String field = fieldWrapper.apply(fieldName);
+        return String.format("update %s set %s =? where %s is null or %s = ''", tableName, field, field, field);
     }
 
     public int insert(T t) {
@@ -217,7 +266,8 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
         this.removeUpdate(entity);
         //
         Entity where = new Entity();
-        where.set(ID_STR, id);
+        // 使用 Condition 绑定主键值，避免条件表达式注入（主键值可能来自请求参数）
+        where.set(ID_STR, new Condition(ID_STR, "=", id));
         if (whereConsumer != null) {
             whereConsumer.accept(where);
         }
@@ -284,7 +334,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return 影响行数
      */
     public int delByBean(T info) {
-        Entity where = this.dataBeanToEntity(info);
+        Entity where = this.dataBeanToQueryEntity(info);
         Assert.state(!where.isEmpty(), I18nMessageUtil.get("i18n.no_parameters_added_with_minus_two.a7cf"));
         return this.del(where);
     }
@@ -326,7 +376,12 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
     public int delByKey(Object keyValue, Consumer<Entity> consumer) {
         Entity where = new Entity(tableName);
         if (keyValue != null) {
-            where.set(ID_STR, keyValue);
+            if (keyValue instanceof String) {
+                // 使用 Condition 绑定主键值，避免条件表达式注入（主键值可能来自请求参数）
+                where.set(ID_STR, new Condition(ID_STR, "=", keyValue));
+            } else {
+                where.set(ID_STR, keyValue);
+            }
         }
         if (consumer != null) {
             consumer.accept(where);
@@ -342,7 +397,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return true 存在
      */
     public boolean exists(T data) {
-        Entity entity = this.dataBeanToEntity(data);
+        Entity entity = this.dataBeanToQueryEntity(data);
         return this.exists(entity);
     }
 
@@ -353,8 +408,11 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return true 存在
      */
     public boolean exists(String dataId) {
+        if (StrUtil.isEmpty(dataId)) {
+            return false;
+        }
         Entity entity = Entity.create();
-        entity.set(ID_STR, dataId);
+        entity.set(ID_STR, new Condition(ID_STR, "=", dataId));
         long count = this.count(entity);
         return count > 0;
     }
@@ -413,7 +471,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return List
      */
     public List<T> queryList(T data, int count, Order... orders) {
-        Entity where = this.dataBeanToEntity(data);
+        Entity where = this.dataBeanToQueryEntity(data);
         return this.queryList(where, count, orders);
     }
 
@@ -485,7 +543,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return data
      */
     public List<T> listByBean(T data, boolean fill) {
-        Entity where = this.dataBeanToEntity(data);
+        Entity where = this.dataBeanToQueryEntity(data);
         List<Entity> entitys = this.queryList(where);
         return this.entityToBeanList(entitys, fill);
     }
@@ -497,7 +555,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
      * @return data
      */
     public T queryByBean(T data) {
-        Entity where = this.dataBeanToEntity(data);
+        Entity where = this.dataBeanToQueryEntity(data);
         Entity entity = this.query(where);
         return this.entityToBean(entity, true);
     }
@@ -515,7 +573,7 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
     }
 
     public long count(T data) {
-        return super.count(this.dataBeanToEntity(data));
+        return super.count(this.dataBeanToQueryEntity(data));
     }
 
     /**
@@ -585,69 +643,199 @@ public abstract class BaseDbService<T extends BaseDbModel> extends BaseDbCommonS
         String order = paramMap.get("order");
         //
         Page pageReq = this.parsePage(paramMap);
+        this.removeNotExistWorkspaceParam(paramMap);
+        Entity where = buildWhere(paramMap, DialectUtil::wrapField);
+        // 排序
+        if (StrUtil.isNotEmpty(orderField)) {
+            orderField = StrUtil.removeAll(orderField, "%");
+            if (isSafeFieldName(orderField)) {
+                pageReq.addOrder(new Order(DialectUtil.wrapField(orderField), StrUtil.equalsIgnoreCase(order, "ascend") ? Direction.ASC : Direction.DESC));
+            } else {
+                log.warn("ignore invalid order field: {}", orderField);
+            }
+        }
+        return this.listPage(where, pageReq, fill);
+    }
+
+    /**
+     * 注入服务端强制过滤条件，并先剔除客户端传入的同字段参数。
+     * <p>
+     * 服务端强制条件（工作空间隔离的 {@code workspaceId}/{@code workspaceId:in} 等）与客户端查询参数
+     * 共用同一套 {@code paramMap} 字符串协议：客户端可以构造 {@code workspaceId}、{@code workspaceId:in}、
+     * {@code %workspaceId%} 等「{@link #resolveFilterField(String)} 后同字段」的 key，在
+     * {@link #buildWhere(Map, Function)} 中被映射为同一个数据库字段，从而覆盖服务端注入的强制条件
+     * （2026-11-08 审计 P1-1）。
+     * <p>
+     * 本方法在写入强制条件前先删除所有解析后同字段的客户端 key（忽略大小写，避免 {@code WorkspaceId}
+     * 之类的变体绕过），保证最终查询条件唯一来自服务端。
+     *
+     * @param paramMap 请求参数（会被原地修改）
+     * @param rawKey   服务端强制条件参数名，如 {@code workspaceId}、{@code workspaceId:in}
+     * @param value    强制条件值
+     */
+    public static void putForcedFilter(Map<String, String> paramMap, String rawKey, String value) {
+        String field = resolveFilterField(rawKey);
+        if (field == null) {
+            throw new IllegalArgumentException("invalid forced filter field: " + rawKey);
+        }
+        paramMap.keySet().removeIf(key -> StrUtil.equalsIgnoreCase(field, resolveFilterField(key)));
+        paramMap.put(rawKey, value);
+    }
+
+    /**
+     * 根据请求参数构建查询条件
+     * <p>
+     * 请求参数名会被当作数据库字段名使用，必须先校验为合法标识符、并用 {@link Condition} 绑定值，避免 SQL 注入；
+     * 同时 {@code %field%}、{@code field:in}、{@code field[0]/field[1]} 等过滤语法必须在字段名校验前剥离后缀。
+     * <p>
+     * 独立成静态包级方法是为了让单元测试能直接断言构建结果：2.11.13 曾因在字段名校验时未先剥离 {@code :in}
+     * 后缀，导致 {@code workspaceId:in} 被静默丢弃、工作空间隔离整体失效。**禁止只测试
+     * {@link #resolveFilterField(String)} 而跳过本方法**，否则同类回归仍会逃逸。
+     *
+     * @param paramMap     请求参数（调用方需已移除 page/limit/order_field/order 等分页参数）
+     * @param fieldWrapper 字段名包裹器（生产为 {@link DialectUtil#wrapField(String)}，单测可注入简单实现）
+     * @return 查询条件
+     */
+    /**
+     * 剔除「实体表里没有 workspaceId 列」时客户端仍携带的工作空间参数。
+     * <p>
+     * 客户端（含旧脚本、统一封装的请求头/参数）习惯给所有列表接口都带上 {@code workspaceId}，
+     * 但机器资产（{@code MACHINE_NODE_INFO}）、集群等实体并不属于工作空间。这类参数如果直接进
+     * {@link #buildWhere}，会被当成列名拼进 SQL，报 {@code Column "WORKSPACEID" not found} 并 500。
+     * 只对「非工作空间实体」生效，工作空间实体的隔离条件（{@code injectWorkspaceParam}）不受影响。
+     *
+     * @param paramMap 请求参数（会被就地修改）
+     */
+    private void removeNotExistWorkspaceParam(Map<String, String> paramMap) {
+        if (CollUtil.isEmpty(paramMap) || this.tClass == null) {
+            return;
+        }
+        if (removeNotExistWorkspaceParam(this.tClass, paramMap)) {
+            log.debug("ignore workspaceId filter for non-workspace entity: {}", this.tClass.getSimpleName());
+        }
+    }
+
+    /**
+     * 非工作空间实体剔除 workspaceId 过滤参数（可单测的纯函数版本）
+     *
+     * @param entityClass 实体类型
+     * @param paramMap    请求参数（就地修改）
+     * @return true 确实剔除了参数
+     */
+    static boolean removeNotExistWorkspaceParam(Class<?> entityClass, Map<String, String> paramMap) {
+        if (CollUtil.isEmpty(paramMap) || entityClass == null) {
+            return false;
+        }
+        if (ReflectUtil.getField(entityClass, "workspaceId") != null) {
+            return false;
+        }
+        return paramMap.keySet().removeIf(key -> StrUtil.equalsIgnoreCase("workspaceId", resolveFilterField(key)));
+    }
+
+    static Entity buildWhere(Map<String, String> paramMap, Function<String, String> fieldWrapper) {
         Entity where = Entity.create();
         List<String> ignoreField = new ArrayList<>(10);
         // 查询条件
         for (Map.Entry<String, String> stringStringEntry : paramMap.entrySet()) {
-            String key = stringStringEntry.getKey();
+            String rawKey = stringStringEntry.getKey();
             String value = stringStringEntry.getValue();
             if (StrUtil.isEmpty(value)) {
                 continue;
             }
-            key = StrUtil.removeAll(key, "%");
-            if (StrUtil.startWith(stringStringEntry.getKey(), "%") && StrUtil.endWith(stringStringEntry.getKey(), "%")) {
-                where.set(DialectUtil.wrapField(key), StrUtil.format(" like '%{}%'", value));
-            } else if (StrUtil.endWith(stringStringEntry.getKey(), "%")) {
-                where.set(DialectUtil.wrapField(key), StrUtil.format(" like '{}%'", value));
-            } else if (StrUtil.startWith(stringStringEntry.getKey(), "%")) {
-                where.set(DialectUtil.wrapField(key), StrUtil.format(" like '%{}'", value));
+            String key = StrUtil.removeAll(rawKey, "%");
+            // 请求参数名会被当作数据库字段名使用，必须先校验为合法标识符，避免被拼接为 SQL 片段；
+            // 注意 :in 后缀要在校验前剥离，否则 workspaceId:in 这类集合过滤会被误判为非法字段而静默丢弃
+            String filterField = resolveFilterField(rawKey);
+            if (filterField == null) {
+                log.warn("ignore invalid query field name: {}", rawKey);
+                continue;
+            }
+            String timeKey = StrUtil.removeAny(key, "[0]", "[1]");
+            if (!StrUtil.equals(key, timeKey) && !StrUtil.containsIgnoreCase(key, "time")) {
+                // [0]/[1] 只属于时间范围过滤协议；非时间字段带该后缀会生成非法列名（如 `foo[0]`）导致 500
+                log.warn("ignore non-time range filter field: {}", rawKey);
+                continue;
+            }
+            String wrapField = fieldWrapper.apply(key);
+            if (StrUtil.endWith(key, ":in")) {
+                where.set(fieldWrapper.apply(filterField), StrUtil.split(value, StrUtil.COMMA));
+            } else if (StrUtil.startWith(rawKey, "%") && StrUtil.endWith(rawKey, "%")) {
+                where.set(wrapField, new Condition(wrapField, "like", "%" + value + "%"));
+            } else if (StrUtil.endWith(rawKey, "%")) {
+                where.set(wrapField, new Condition(wrapField, "like", value + "%"));
+            } else if (StrUtil.startWith(rawKey, "%")) {
+                where.set(wrapField, new Condition(wrapField, "like", "%" + value));
             } else if (StrUtil.containsIgnoreCase(key, "time") && StrUtil.contains(value, "~")) {
                 // 时间筛选
                 String[] val = StrUtil.splitToArray(value, "~");
                 if (val.length == 2) {
                     DateTime startDateTime = DateUtil.parse(val[0], DatePattern.NORM_DATETIME_FORMAT);
-                    where.set(key, ">= " + startDateTime.getTime());
+                    where.set(wrapField, new Condition(wrapField, ">=", startDateTime.getTime()));
 
                     DateTime endDateTime = DateUtil.parse(val[1], DatePattern.NORM_DATETIME_FORMAT);
                     if (startDateTime.equals(endDateTime)) {
                         endDateTime = DateUtil.endOfDay(endDateTime);
                     }
                     // 防止字段重复
-                    where.set(key + " ", "<= " + endDateTime.getTime());
+                    where.set(wrapField + " ", new Condition(wrapField, "<=", endDateTime.getTime()));
                 }
             } else if (StrUtil.containsIgnoreCase(key, "time")) {
                 // 时间筛选
-                String timeKey = StrUtil.removeAny(key, "[0]", "[1]");
                 if (ignoreField.contains(timeKey)) {
                     continue;
                 }
+                String timeWrapField = fieldWrapper.apply(timeKey);
                 String startTime = paramMap.get(timeKey + "[0]");
                 String endTime = paramMap.get(timeKey + "[1]");
                 if (StrUtil.isAllNotEmpty(startTime, endTime)) {
                     DateTime startDateTime = DateUtil.parse(startTime, DatePattern.NORM_DATETIME_FORMAT);
-                    where.set(timeKey, ">= " + startDateTime.getTime());
+                    where.set(timeWrapField, new Condition(timeWrapField, ">=", startDateTime.getTime()));
 
                     DateTime endDateTime = DateUtil.parse(endTime, DatePattern.NORM_DATETIME_FORMAT);
                     if (startDateTime.equals(endDateTime)) {
                         endDateTime = DateUtil.endOfDay(endDateTime);
                     }
                     // 防止字段重复
-                    where.set(timeKey + " ", "<= " + endDateTime.getTime());
+                    where.set(timeWrapField + " ", new Condition(timeWrapField, "<=", endDateTime.getTime()));
                 }
                 ignoreField.add(timeKey);
-            } else if (StrUtil.endWith(key, ":in")) {
-                String inKey = StrUtil.removeSuffix(key, ":in");
-                where.set(DialectUtil.wrapField(inKey), StrUtil.split(value, StrUtil.COMMA));
             } else {
-                where.set(DialectUtil.wrapField(key), value);
+                // 使用 Condition 绑定查询值，避免值被 Hutool 解析为条件表达式
+                where.set(wrapField, new Condition(wrapField, "=", value));
             }
         }
-        // 排序
-        if (StrUtil.isNotEmpty(orderField)) {
-            orderField = StrUtil.removeAll(orderField, "%");
-            pageReq.addOrder(new Order(DialectUtil.wrapField(orderField), StrUtil.equalsIgnoreCase(order, "ascend") ? Direction.ASC : Direction.DESC));
+        return where;
+    }
+
+    /**
+     * 解析过滤参数名对应的数据库字段名
+     * <p>
+     * 支持 {@code %field%} 模糊查询、{@code field:in} 集合查询、{@code field[0]/field[1]} 时间范围；
+     * 先剥离这些后缀再校验字段名，避免 {@code workspaceId:in} 被误判为非法字段而丢弃。
+     *
+     * @param rawKey 原始请求参数名
+     * @return 合法字段名；非法返回 null
+     */
+    static String resolveFilterField(String rawKey) {
+        if (StrUtil.isEmpty(rawKey)) {
+            return null;
         }
-        return this.listPage(where, pageReq, fill);
+        String field = StrUtil.removeAll(rawKey, "%");
+        if (StrUtil.endWith(field, ":in")) {
+            field = StrUtil.removeSuffix(field, ":in");
+        }
+        field = StrUtil.removeAny(field, "[0]", "[1]");
+        return isSafeFieldName(field) ? field : null;
+    }
+
+    /**
+     * 是否为合法的数据库字段名（仅允许字母、数字、下划线）
+     *
+     * @param fieldName 字段名
+     * @return true 合法
+     */
+    private static boolean isSafeFieldName(String fieldName) {
+        return StrUtil.isNotEmpty(fieldName) && SAFE_FIELD_PATTERN.matcher(fieldName).matches();
     }
 
     public PageResultDto<T> listPage(Entity where, Page page, boolean fill) {

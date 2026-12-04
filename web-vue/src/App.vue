@@ -1,3 +1,14 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <a-config-provider
     :locale="antdLang"
@@ -8,6 +19,9 @@
       // }
     }"
   >
+    <!-- 主题变量层：把当前算法（亮/暗/紧凑）下的设计 token 写成 --jp-*，页面样式只允许引用 var(--jp-*)
+         必须放在 a-config-provider 内部：useToken 只有在 provider 内才能拿到当前算法的 token -->
+    <ThemeVarsProvider />
     <a-spin v-bind="globalLoadingProps">
       <router-view v-if="routerActivation" />
       <div v-if="pageloading" class="pageLoading"></div>
@@ -20,6 +34,7 @@ import { theme } from 'ant-design-vue'
 import { onMounted, onUnmounted } from 'vue'
 import { SpinProps } from 'ant-design-vue/es/spin/Spin'
 import { changeLang } from './i18n'
+import { ThemeVarsProvider } from './utils/theme-vars'
 import { useI18n } from 'vue-i18n'
 import { Locale } from 'ant-design-vue/es/locale'
 const routerActivation = ref(true)

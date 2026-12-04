@@ -1,3 +1,14 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <div>
     <!-- 布局 -->
@@ -13,6 +24,9 @@
               </a-button>
               <a-button size="small" type="primary" @click="backupList">
                 {{ $t('i18n_9014d6d289') }}
+              </a-button>
+              <a-button size="small" type="primary" @click="versionList">
+                {{ $t('i18n_fe86275d4d') }}
               </a-button>
             </a-space>
           </div>
@@ -44,11 +58,13 @@
             size="middle"
             :loading="loading"
             :columns="columns"
-            :pagination="false"
+            :pagination="pagination"
             bordered
             :scroll="{
-              x: 'max-content'
+              x: 'max-content',
+              y: 'calc(100vh - 250px)'
             }"
+            @change="handleTableChange"
           >
             <template #title>
               <!-- <a-tag color="#2db7f5">项目目录: {{ absPath }}</a-tag>-->
@@ -486,6 +502,24 @@
     >
       <projectFileBackup v-if="backupListVisible" :node-id="nodeId" :project-id="projectId"></projectFileBackup>
     </CustomModal>
+    <!-- 版本快照（构建发布生成，支持直接回滚） -->
+    <CustomModal
+      v-if="versionListVisible"
+      v-model:open="versionListVisible"
+      destroy-on-close
+      width="80vw"
+      height="80vh"
+      :title="$t('i18n_fe86275d4d')"
+      :footer="null"
+      :mask-closable="true"
+      @cancel="
+        () => {
+          loadData()
+        }
+      "
+    >
+      <projectFileVersion v-if="versionListVisible" :node-id="nodeId" :project-id="projectId"></projectFileVersion>
+    </CustomModal>
   </div>
 </template>
 <script>
@@ -504,15 +538,24 @@ import {
   copyFileFolder,
   compressFileFolder
 } from '@/api/node-project'
-import { ZIP_ACCEPT, renderSize, formatDuration, concurrentExecution, parseTime } from '@/utils/const'
+import {
+  ZIP_ACCEPT,
+  renderSize,
+  formatDuration,
+  concurrentExecution,
+  parseTime,
+  PAGE_DEFAULT_SHOW_TOTAL
+} from '@/utils/const'
 import codeEditor from '@/components/codeEditor'
 import projectFileBackup from './project-file-backup.vue'
+import projectFileVersion from './project-file-version.vue'
 import { uploadPieces } from '@/utils/upload-pieces'
 
 export default {
   components: {
     codeEditor,
-    projectFileBackup
+    projectFileBackup,
+    projectFileVersion
   },
   inject: ['globalLoading'],
   props: {
@@ -541,6 +584,7 @@ export default {
       loading: false,
       treeList: [],
       fileList: [],
+      allFileList: [],
       uploadFileList: [],
       tempNode: {},
       temp: {},
@@ -550,6 +594,7 @@ export default {
       uploadRemoteFileVisible: false,
       editFileVisible: false,
       backupListVisible: false,
+      versionListVisible: false,
       successSize: 0,
       fileContent: '',
       treeReplaceFields: {
@@ -606,7 +651,7 @@ export default {
         {
           title: this.$t('i18n_2b6bc0f293'),
           dataIndex: 'operation',
-          width: '180px',
+          width: '1%',
           align: 'center',
           fixed: 'right'
         }
@@ -620,6 +665,17 @@ export default {
             trigger: 'change'
           }
         ]
+      },
+      pagination: {
+        current: 1,
+        pageSize: 50,
+        total: 0,
+        showSizeChanger: true,
+        showQuickJumper: true,
+        showTotal: (total) => {
+          return PAGE_DEFAULT_SHOW_TOTAL(total)
+        },
+        pageSizeOptions: ['20', '50', '100', '200']
       },
       addFileFolderVisible: false,
       // 目录1 文件2 标识
@@ -1091,6 +1147,8 @@ export default {
         })
         return false
       }
+      // 切换目录或刷新时回到第一页，避免停留在不存在的页码
+      this.pagination.current = 1
       // 请求参数
       const params = {
         nodeId: this.nodeId,
@@ -1102,19 +1160,37 @@ export default {
       // 加载文件
       getFileList(params).then((res) => {
         if (res.code === 200) {
-          // 区分目录和文件
-          res.data.forEach((element) => {
-            // if (!element.isDirectory) {
-            // 设置文件表格
-            this.fileList.push({
-              ...element
-            })
-            // }
-          })
+          // 保存全量数据
+          this.allFileList = res.data.map((element) => ({
+            ...element
+          }))
+          // 更新分页总数
+          this.pagination.total = res.data.length
+          // 根据分页设置显示数据
+          this.updatePagedFileList()
           this.fileList2TreeData(res.data)
         }
         this.loading = false
       })
+    },
+    // 表格分页变化
+    handleTableChange(pagination) {
+      this.pagination.current = pagination.current
+      this.pagination.pageSize = pagination.pageSize
+      this.updatePagedFileList()
+    },
+    // 更新分页数据
+    updatePagedFileList() {
+      const { pageSize } = this.pagination
+      // 数据量减少时修正当前页码，避免出现空白页
+      const maxPage = Math.max(1, Math.ceil(this.allFileList.length / pageSize))
+      if (this.pagination.current > maxPage) {
+        this.pagination.current = maxPage
+      }
+      const current = this.pagination.current
+      const start = (current - 1) * pageSize
+      const end = start + pageSize
+      this.fileList = this.allFileList.slice(start, end)
     },
     // 清空文件
     clearFile() {
@@ -1242,6 +1318,9 @@ export default {
       })
     },
     // 查看备份列表
+    versionList() {
+      this.versionListVisible = true
+    },
     backupList() {
       this.backupListVisible = true
     },

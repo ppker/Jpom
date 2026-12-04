@@ -19,6 +19,7 @@ import org.dromara.jpom.common.ILoadEvent;
 import org.dromara.jpom.common.ServerConst;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.db.TableName;
+import org.dromara.jpom.dialect.DialectUtil;
 import org.dromara.jpom.model.BaseWorkspaceModel;
 import org.dromara.jpom.model.data.WorkspaceModel;
 import org.dromara.jpom.service.IStatusRecover;
@@ -60,6 +61,10 @@ public class DataInitEvent implements ILoadEvent, ICacheTask {
         for (BaseDbService<?> value : groupServiceMap.values()) {
             if (value.isCanGroup()) {
                 value.repairGroupFiled();
+            } else if (value.isCanGroupName()) {
+                // 新版本分组字段（groupName，如 PIPELINE_INFO、机器资产）：同一套「启动时把 null/空串修复为默认分组」规则。
+                // 用 else if 是因为一个模型只会用其中一种字段；两种都有时以旧字段为准，避免同一次启动重复 UPDATE
+                value.repairGroupNameFiled();
             }
         }
         // 状态恢复的数据
@@ -99,7 +104,10 @@ public class DataInitEvent implements ILoadEvent, ICacheTask {
                 TableName tableName1 = parents.getAnnotation(TableName.class);
                 Assert.notNull(tableName1, I18nMessageUtil.get("i18n.parent_table_info_config_error.2f52") + aClass);
             }
-            String sql = "select workspaceId,count(1) as allCount from " + tableName.value() + " group by workspaceId";
+            String workspaceIdField = DialectUtil.wrapField("workspaceId");
+            String value = workspaceService.parseRealTableName(tableName);
+            String sql =StrUtil.format("select {},count(1) as allCount from {} group by {}",
+                workspaceIdField, value,workspaceIdField);
             List<Entity> query = workspaceService.query(sql);
             for (Entity entity : query) {
                 String workspaceId = (String) entity.get("workspaceId");
@@ -107,9 +115,9 @@ public class DataInitEvent implements ILoadEvent, ICacheTask {
                 if (workspaceIds.contains(workspaceId)) {
                     continue;
                 }
-                String format = StrUtil.format(I18nMessageUtil.get("i18n.table_error_workspace_data.9021"), I18nMessageUtil.get(tableName.nameKey()), tableName.value(), allCount, workspaceId);
+                String format = StrUtil.format(I18nMessageUtil.get("i18n.table_error_workspace_data.9021"), I18nMessageUtil.get(tableName.nameKey()), value, allCount, workspaceId);
                 log.error(format);
-                List<String> stringList = errorWorkspaceTable.computeIfAbsent(tableName.value(), s -> new ArrayList<>());
+                List<String> stringList = errorWorkspaceTable.computeIfAbsent(value, s -> new ArrayList<>());
                 stringList.add(format);
             }
         }

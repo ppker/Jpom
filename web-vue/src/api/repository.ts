@@ -1,12 +1,12 @@
-///
-/// Copyright (c) 2019 Of Him Code Technology Studio
-/// Jpom is licensed under Mulan PSL v2.
-/// You can use this software according to the terms and conditions of the Mulan PSL v2.
-/// You may obtain a copy of Mulan PSL v2 at:
-/// 			http://license.coscl.org.cn/MulanPSL2
-/// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-/// See the Mulan PSL v2 for more details.
-///
+/*
+ * Copyright (c) 2019 Of Him Code Technology Studio
+ * Jpom is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * 			http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
 
 import axios, { loadRouterBase } from './config'
 
@@ -68,6 +68,34 @@ export function importData(formData) {
 export function getRepositoryInfo(params) {
   return axios({
     url: '/build/repository/get',
+    method: 'get',
+    params
+  })
+}
+
+/**
+ * 共享给当前工作空间的仓库列表
+ *
+ * @param {Object} params 分页和查询参数
+ * @return {axios} 请求结果 axios 对象
+ */
+export function getSharedRepositoryList(params) {
+  return axios({
+    url: '/build/repository/shared-list',
+    method: 'post',
+    data: params
+  })
+}
+
+/**
+ * 仓库已共享的工作空间
+ *
+ * @param {Object} params 仓库 id
+ * @return {axios} 请求结果 axios 对象
+ */
+export function getRepositoryShareTargets(params) {
+  return axios({
+    url: '/build/repository/share-targets',
     method: 'get',
     params
   })

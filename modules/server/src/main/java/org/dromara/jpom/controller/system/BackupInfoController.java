@@ -30,6 +30,8 @@ import org.dromara.jpom.common.UrlRedirectUtil;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.common.validator.ValidatorItem;
 import org.dromara.jpom.common.validator.ValidatorRule;
+import org.dromara.jpom.service.user.TriggerUrlAssembler;
+import org.dromara.jpom.service.user.TriggerUrls;
 import org.dromara.jpom.db.DbExtConfig;
 import org.dromara.jpom.db.StorageServiceFactory;
 import org.dromara.jpom.db.TableName;
@@ -72,11 +74,14 @@ public class BackupInfoController extends BaseServerController {
 
     private final BackupInfoService backupInfoService;
     private final SystemParametersServer systemParametersServer;
+    private final TriggerUrlAssembler triggerUrlAssembler;
 
     public BackupInfoController(BackupInfoService backupInfoService,
-                                SystemParametersServer systemParametersServer) {
+                                SystemParametersServer systemParametersServer,
+                                TriggerUrlAssembler triggerUrlAssembler) {
         this.backupInfoService = backupInfoService;
         this.systemParametersServer = systemParametersServer;
+        this.triggerUrlAssembler = triggerUrlAssembler;
     }
 
     /**
@@ -120,7 +125,7 @@ public class BackupInfoController extends BaseServerController {
     public IJsonMessage<String> restoreBackup(@ValidatorItem(value = ValidatorRule.NOT_BLANK, msg = "i18n.data_id_cannot_be_empty.403b") String id) {
         // 根据 id 查询备份信息
         BackupInfoModel backupInfoModel = backupInfoService.getByKey(id);
-        Objects.requireNonNull(backupInfoModel, I18nMessageUtil.get("i18n.backup_data_not_exist.f88c"));
+        Assert.notNull(backupInfoModel, I18nMessageUtil.get("i18n.backup_data_not_exist.f88c"));
 
         // 检查备份文件是否存在
         String filePath = backupInfoModel.getFilePath();
@@ -129,7 +134,7 @@ public class BackupInfoController extends BaseServerController {
             return new JsonMessage<>(400, I18nMessageUtil.get("i18n.backup_file_not_exist.9628"));
         }
         // 清空 sql 加载记录
-        StorageServiceFactory.clearExecuteSqlLog();
+        StorageServiceFactory.getInstance().clearExecuteSqlLog();
         // 还原备份文件
         boolean flag = backupInfoService.restoreWithSql(filePath);
         if (flag) {
@@ -199,7 +204,7 @@ public class BackupInfoController extends BaseServerController {
         String saveFileName = UnicodeUtil.toUnicode(originalFilename);
         saveFileName = saveFileName.replace(StrUtil.BACKSLASH, "_");
         // 存储目录
-        File directory = FileUtil.file(StorageServiceFactory.dbLocalPath(), DbExtConfig.BACKUP_DIRECTORY_NAME);
+        File directory = FileUtil.file(StorageServiceFactory.getInstance().dbLocalPath(), DbExtConfig.BACKUP_DIRECTORY_NAME);
         // 生成唯一id
         String format = String.format("%s_%s", IdUtil.fastSimpleUUID(), saveFileName);
         format = StrUtil.maxLength(format, 40);
@@ -238,7 +243,7 @@ public class BackupInfoController extends BaseServerController {
     public void downloadBackup(@ValidatorItem(value = ValidatorRule.NOT_BLANK, msg = "i18n.data_id_cannot_be_empty.403b") String id, HttpServletResponse response) {
         // 根据 id 查询备份信息
         BackupInfoModel backupInfoModel = backupInfoService.getByKey(id);
-        Objects.requireNonNull(backupInfoModel, I18nMessageUtil.get("i18n.backup_data_not_exist.f88c"));
+        Assert.notNull(backupInfoModel, I18nMessageUtil.get("i18n.backup_data_not_exist.f88c"));
 
         // 检查备份文件是否存在
         File file = new File(backupInfoModel.getFilePath());
@@ -267,7 +272,7 @@ public class BackupInfoController extends BaseServerController {
         Set<Class<?>> classes = ClassUtil.scanPackageByAnnotation("org.dromara.jpom", TableName.class);
         Map<String, String> TABLE_NAME_MAP = CollStreamUtil.toMap(classes, aClass -> {
             TableName tableName = aClass.getAnnotation(TableName.class);
-            return tableName.value();
+            return backupInfoService.parseRealTableName(tableName);
         }, aClass -> {
             TableName tableName = aClass.getAnnotation(TableName.class);
             return I18nMessageUtil.get(tableName.nameKey());
@@ -293,24 +298,13 @@ public class BackupInfoController extends BaseServerController {
     @Feature(method = MethodFeature.EDIT)
     public IJsonMessage<Map<String, String>> getTriggerUrl(String rest, HttpServletRequest request) {
         String configToken = systemParametersServer.getConfig("backup-db-token", String.class);
-        if (StrUtil.isEmpty(configToken) || StrUtil.isNotEmpty(rest)) {
-            configToken = IdUtil.fastUUID();
-            String desc = I18nMessageUtil.get("i18n.backup_data_trigger.a71a");
-            systemParametersServer.upsert("backup-db-token", configToken, desc);
-        }
-        Map<String, String> map = this.getToken(configToken, request);
-        String string = I18nMessageUtil.get("i18n.reset_success.faa3");
-        return JsonMessage.success(StrUtil.isEmpty(rest) ? "ok" : string, map);
+        Map<String, String> map = triggerUrlAssembler.issueGlobal(configToken, rest,
+            token -> systemParametersServer.upsert("backup-db-token", token, I18nMessageUtil.get("i18n.backup_data_trigger.a71a")),
+            TriggerUrls.builder()
+                .add("triggerUrl", ServerOpenApi.BACKUP_TRIGGER_URL)
+                .withoutDataId()
+                .build(), request);
+        return JsonMessage.success(TriggerUrlAssembler.successMessage(rest), map);
     }
 
-    private Map<String, String> getToken(String token, HttpServletRequest request) {
-        String contextPath = UrlRedirectUtil.getHeaderProxyPath(request, ServerConst.PROXY_PATH);
-        String url = ServerOpenApi.BACKUP_TRIGGER_URL.
-            replace("{token}", token);
-        String triggerBuildUrl = String.format("/%s/%s", contextPath, url);
-        Map<String, String> map = new HashMap<>(10);
-        map.put("triggerUrl", FileUtil.normalize(triggerBuildUrl));
-        map.put("token", token);
-        return map;
-    }
 }

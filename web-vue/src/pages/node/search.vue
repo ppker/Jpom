@@ -1,3 +1,14 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <div class="">
     <template v-if="useSuggestions">
@@ -9,8 +20,7 @@
       ref="nodeProjectSearch"
       table-name="nodeProjectSearch"
       is-show-tools
-      default-auto-refresh
-      :auto-refresh-time="5"
+      :auto-refresh-time="30"
       :active-page="activePage"
       :data-source="projList"
       :columns="columns"
@@ -696,7 +706,7 @@ export default {
       noFileModes,
       nodeMap: {},
       drawerTitle: '',
-      loading: true,
+      loading: false,
       temp: {},
       drawerFileVisible: false,
       drawerConsoleVisible: false,
@@ -806,7 +816,7 @@ export default {
           align: 'center',
           fixed: 'right',
 
-          width: '190px'
+          width: '1%'
         }
       ],
 
@@ -886,6 +896,10 @@ export default {
   },
   methods: {
     getNodeProjectData(pointerEvent, loading) {
+      // 防重入：上一轮刷新（尤其节点离线时的慢请求）未结束前不再叠加新请求
+      if (this.loading) {
+        return
+      }
       this.loading = true
       this.listQuery.page = pointerEvent?.altKey || pointerEvent?.ctrlKey ? 1 : this.listQuery.page
       this.nodeId && (this.listQuery.nodeId = this.nodeId)
@@ -906,7 +920,8 @@ export default {
 
             // 重新计算倒计时
             // this.countdownTime = Date.now() + this.refreshInterval * 1000
-            this.$refs.nodeProjectSearch.countDownChange()
+            // 引导态（useSuggestions=true）下 CustomTable 未渲染，$refs 可能为空
+            this.$refs.nodeProjectSearch?.countDownChange?.()
           }
         })
         .finally(() => {

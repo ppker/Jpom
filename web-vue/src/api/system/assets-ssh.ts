@@ -1,12 +1,12 @@
-///
-/// Copyright (c) 2019 Of Him Code Technology Studio
-/// Jpom is licensed under Mulan PSL v2.
-/// You can use this software according to the terms and conditions of the Mulan PSL v2.
-/// You may obtain a copy of Mulan PSL v2 at:
-/// 			http://license.coscl.org.cn/MulanPSL2
-/// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-/// See the Mulan PSL v2 for more details.
-///
+/*
+ * Copyright (c) 2019 Of Him Code Technology Studio
+ * Jpom is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * 			http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
 
 import { t } from '@/i18n'
 import axios from '@/api/config'
@@ -42,6 +42,15 @@ export function machineSshListGroup(params) {
 export function machineSshEdit(params) {
   return axios({
     url: '/system/assets/ssh/edit',
+    method: 'post',
+    data: params
+  })
+}
+
+// 立即重试 ssh 监控（清空失败计数并马上执行一次）
+export function machineSshRetryMonitor(params) {
+  return axios({
+    url: '/system/assets/ssh/retry-monitor',
     method: 'post',
     data: params
   })
@@ -135,5 +144,6 @@ export function importData(formData) {
 export const statusMap = {
   0: { desc: t('i18n_757a730c9e'), color: 'red' },
   1: { desc: t('i18n_fd6e80f1e0'), color: 'green' },
-  2: { desc: t('i18n_46158d0d6e'), color: 'orange' }
+  2: { desc: t('i18n_46158d0d6e'), color: 'orange' },
+  3: { desc: t('i18n_751ead594f'), color: 'orange' }
 }

@@ -18,23 +18,25 @@ import cn.hutool.core.lang.Opt;
 import cn.hutool.core.lang.Tuple;
 import cn.hutool.core.util.*;
 import cn.hutool.crypto.SecureUtil;
-import cn.hutool.http.GlobalHeaders;
-import cn.hutool.http.Header;
-import cn.hutool.http.useragent.UserAgentInfo;
-import cn.hutool.system.JavaInfo;
 import cn.hutool.system.OsInfo;
 import cn.hutool.system.SystemUtil;
 import cn.keepbx.jpom.Type;
 import cn.keepbx.jpom.model.JsonMessage;
 import com.alibaba.fastjson2.JSONObject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
 import org.dromara.jpom.JpomApplication;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.system.JpomRuntimeException;
 import org.dromara.jpom.util.CommandUtil;
+import org.dromara.jpom.util.ProcessIsolation;
 import org.dromara.jpom.util.JsonFileUtil;
+import org.dromara.jpom.util.PlatformUtil;
 import org.springframework.util.Assert;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -99,9 +101,29 @@ public class JpomManifest {
      */
     private final String osName = SystemUtil.getOsInfo().getName();
     /**
+     * 系统架构（规范化后的值，如 amd64、arm64），与 Go 插件端 {@code arch} 口径一致
+     */
+    private final String arch = PlatformUtil.normalizeArch(SystemUtil.getOsInfo().getArch());
+    /**
+     * 运行平台（os/arch，如 linux/amd64），与 Go 插件端 {@code platform} 口径一致。
+     * <p>Java 升级包与平台无关，该字段只用于界面展示（在线升级页「平台」列）。</p>
+     */
+    private final String platform = buildPlatform();
+    /**
      * 安装id
      */
     private String installId;
+    /**
+     * 所在 systemd 单元（如 {@code jpom-agent.service}）。
+     * <p>同机多插件端若落在同一单元，升级其中一个会按 {@code KillMode=control-group} 把另一个一并终止；
+     * 服务端据此做同机比对并在在线升级页给出提示。未由 systemd 单元托管时为空串。</p>
+     */
+    private final String serviceUnit = ProcessIsolation.serviceUnit();
+    /**
+     * 主机标识摘要（machine-id 的 sha1 前 12 位），用于识别「同一台主机上的多个插件端」。
+     * <p>只上报摘要不上报原值。读不到（Windows/受限容器）时为空串。</p>
+     */
+    private final String hostId = ProcessIsolation.hostId();
 
     private static JpomManifest buildJpomManifest() {
         JpomManifest jpomManifest = new JpomManifest();
@@ -117,18 +139,30 @@ public class JpomManifest {
         return jpomManifest;
     }
 
-    private static String buildOsInfo() {
-        // Windows NT 10.0; Win64; x64
+    /**
+     * 计算规范化运行平台（os/arch）。
+     * <p>osName 里带版本号（"Windows 10"、"Mac OS X"、"Ubuntu 22.04"），不能直接规范化，
+     * 因此优先用 hutool 的系统判定布尔值，只有都判不出来时才退回 osName 文本。</p>
+     *
+     * @return 平台（如 linux/amd64），无法识别返回 null
+     */
+    private static String buildPlatform() {
         OsInfo osInfo = SystemUtil.getOsInfo();
-        JavaInfo javaInfo = SystemUtil.getJavaInfo();
-        boolean inDocker = StrUtil.isNotEmpty(SystemUtil.get("JPOM_PKG"));
-        String osName = Opt.ofBlankAble(osInfo.getName()).orElseGet(() -> UserAgentInfo.NameUnknown);
-        return StrUtil.format("{} {}; {}; {}",
-            inDocker ? "docker" : osName,
-            Opt.ofBlankAble(osInfo.getVersion()).orElse("0"),
-            Opt.ofBlankAble(osInfo.getArch()).orElse(UserAgentInfo.NameUnknown),
-            Opt.ofBlankAble(javaInfo.getVersion()).orElse(UserAgentInfo.NameUnknown)
-        );
+        String arch = PlatformUtil.normalizeArch(osInfo.getArch());
+        if (StrUtil.isBlank(arch)) {
+            return null;
+        }
+        String os;
+        if (osInfo.isWindows()) {
+            os = "windows";
+        } else if (osInfo.isLinux()) {
+            os = "linux";
+        } else if (osInfo.isMac() || osInfo.isMacOsX()) {
+            os = "darwin";
+        } else {
+            os = PlatformUtil.normalizeOs(osInfo.getName());
+        }
+        return StrUtil.isBlank(os) ? null : os + "/" + arch;
     }
 
     /**
@@ -169,10 +203,8 @@ public class JpomManifest {
                 if (JPOM_MANIFEST == null) {
                     JPOM_MANIFEST = buildJpomManifest();
                 }
-                String jpomTag = StrUtil.format("Jpom {}/{}", JPOM_MANIFEST.getType(), JPOM_MANIFEST.getVersion());
-                String osInfo = buildOsInfo();
-                // Mozilla/5.0 (${os-name} ${os-version}; ${os-arch}; ${jdk-version}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.0000.000 Safari/537.36 ${jpom-type}/${jpom-version}
-                GlobalHeaders.INSTANCE.header(Header.USER_AGENT, StrUtil.format("Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.0000.000 Safari/537.36 {}", osInfo, jpomTag), true);
+                // 出站 User-Agent 唯一产生点：JpomUserAgent（hutool 全局头 + 非 hutool 通道显式取值）
+                JpomUserAgent.applyGlobal(JPOM_MANIFEST.getType(), JPOM_MANIFEST.getVersion());
             }
         }
         return JPOM_MANIFEST;
@@ -180,6 +212,24 @@ public class JpomManifest {
 
     public Type getType() {
         return type;
+    }
+
+    /**
+     * 系统架构（如 amd64、arm64）
+     *
+     * @return 规范化架构，无法识别时返回 null
+     */
+    public String getArch() {
+        return arch;
+    }
+
+    /**
+     * 运行平台（os/arch，如 linux/amd64）
+     *
+     * @return 规范化平台，无法识别时返回 null
+     */
+    public String getPlatform() {
+        return platform;
     }
 
     public long getPid() {
@@ -279,6 +329,14 @@ public class JpomManifest {
 
     public String getOsName() {
         return osName;
+    }
+
+    public String getServiceUnit() {
+        return serviceUnit;
+    }
+
+    public String getHostId() {
+        return hostId;
     }
 
     public String getInstallId() {
@@ -475,6 +533,8 @@ public class JpomManifest {
 
     /**
      * 解析 jpom 安装包
+     * <p>
+     * 支持 .zip（历史发布包）、.tar.gz/.tgz（2.11.13.2 起发布包格式）以及直接传入的 .jar
      *
      * @param path     文件路径
      * @param type     查找类型
@@ -482,6 +542,10 @@ public class JpomManifest {
      * @return 结果文件
      */
     public static File zipFileFind(String path, Type type, String savePath) throws IOException {
+        String fileName = FileUtil.getName(path);
+        if (StrUtil.endWithAnyIgnoreCase(fileName, ".tar.gz", ".tgz")) {
+            return tarGzFileFind(path, type, savePath);
+        }
         String extName = FileUtil.extName(path);
         if (StrUtil.endWithIgnoreCase(extName, "zip")) {
             try (ZipFile zipFile = ZipUtil.toZipFile(FileUtil.file(path), CharsetUtil.CHARSET_UTF_8)) {
@@ -502,5 +566,56 @@ public class JpomManifest {
             return FileUtil.file(path);
         }
         throw new IllegalArgumentException(I18nMessageUtil.get("i18n.not_jpom_install_package.2cca"));
+    }
+
+    /**
+     * 从 tar.gz/.tgz 发布包中提取 lib 目录下对应类型的 jar 文件
+     *
+     * @param path     压缩包路径
+     * @param type     查找类型
+     * @param savePath 保存目录
+     * @return 提取到的 jar 文件
+     * @throws IOException 解析异常
+     */
+    private static File tarGzFileFind(String path, Type type, String savePath) throws IOException {
+        String typeName = type.name().toLowerCase();
+        File foundFile = null;
+        try (InputStream fileStream = FileUtil.getInputStream(path);
+             BufferedInputStream bufferedStream = new BufferedInputStream(fileStream);
+             GzipCompressorInputStream gzipStream = new GzipCompressorInputStream(bufferedStream);
+             TarArchiveInputStream tarStream = new TarArchiveInputStream(gzipStream)) {
+            TarArchiveEntry tarEntry;
+            while ((tarEntry = tarStream.getNextTarEntry()) != null) {
+                if (!tarEntry.isFile()) {
+                    continue;
+                }
+                String entryName = normalizePackageEntryName(tarEntry.getName());
+                String lowerEntryName = entryName.toLowerCase();
+                if (StrUtil.startWith(lowerEntryName, "lib/" + typeName) && StrUtil.endWith(lowerEntryName, ".jar")) {
+                    String name = FileUtil.getName(entryName);
+                    foundFile = FileUtil.writeFromStream(tarStream, FileUtil.file(savePath, name));
+                    break;
+                }
+            }
+        }
+        Assert.state(foundFile != null, StrUtil.format(I18nMessageUtil.get("i18n.invalid_zip_file.3092"), type));
+        return foundFile;
+    }
+
+    /**
+     * 归一化压缩包内文件路径：兼容 tar 打包产生的 ./ 前缀与 Windows 反斜杠
+     *
+     * @param entryName 压缩包内路径
+     * @return 归一化后的路径
+     */
+    private static String normalizePackageEntryName(String entryName) {
+        String name = StrUtil.replace(entryName, "\\", "/");
+        while (StrUtil.startWith(name, "./")) {
+            name = StrUtil.subSuf(name, 2);
+        }
+        while (StrUtil.startWith(name, "/")) {
+            name = StrUtil.subSuf(name, 1);
+        }
+        return name;
     }
 }

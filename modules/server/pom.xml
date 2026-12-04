@@ -16,13 +16,13 @@
     <parent>
         <artifactId>jpom-parent</artifactId>
         <groupId>org.dromara.jpom</groupId>
-        <version>2.11.12</version>
+        <version>2.11.16</version>
         <relativePath>../../pom.xml</relativePath>
     </parent>
     <modelVersion>4.0.0</modelVersion>
     <name>Jpom Server</name>
     <artifactId>server</artifactId>
-    <version>2.11.12</version>
+    <version>2.11.16</version>
     <properties>
         <start-class>org.dromara.jpom.JpomServerApplication</start-class>
     </properties>
@@ -111,6 +111,18 @@
             <version>${project.version}</version>
         </dependency>
 
+        <!-- 反向建连隧道协议与服务端连接层（插件端主动连接服务端） -->
+        <dependency>
+            <groupId>org.dromara.jpom.agent-transport</groupId>
+            <artifactId>agent-transport-tunnel</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.dromara.jpom.agent-transport</groupId>
+            <artifactId>agent-transport-tunnel-ws</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-websocket</artifactId>
@@ -141,6 +153,12 @@
         </dependency>
 
         <dependency>
+            <groupId>org.dromara.jpom.storage-module</groupId>
+            <artifactId>storage-module-dameng</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
             <groupId>me.zhyd.oauth</groupId>
             <artifactId>JustAuth</artifactId>
             <version>1.16.6</version>
@@ -161,6 +179,12 @@
         <dependency>
             <groupId>cn.hutool</groupId>
             <artifactId>hutool-cache</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>commons-net</groupId>
+            <artifactId>commons-net</artifactId>
+            <version>3.11.1</version>
         </dependency>
     </dependencies>
     <build>
@@ -297,8 +321,9 @@
                                     <directory>${project.build.directory}</directory>
                                     <includes>
                                         <include>*.jar</include>
-                                        <include>*.zip</include>
                                         <include>*.tar.gz</include>
+                                        <!-- *.zip 仅过渡期兼容（2.12.0 起发布包只产 tar.gz，旧版客户端在线升级需要 zip 时由 legacy-zip.sh 生成） -->
+                                        <include>*.zip</include>
                                     </includes>
                                 </fileSet>
                             </fileSets>

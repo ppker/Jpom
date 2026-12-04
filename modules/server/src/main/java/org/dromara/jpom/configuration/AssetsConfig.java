@@ -42,6 +42,10 @@ public class AssetsConfig {
      */
     private SshConfig ssh;
     /**
+     * ftp 资产配置
+     */
+    private FtpConfig ftp;
+    /**
      * docker 资产配置
      */
     private DockerConfig docker;
@@ -50,6 +54,13 @@ public class AssetsConfig {
         return ObjectUtil.defaultIfNull(this.ssh, () -> {
             this.ssh = new SshConfig();
             return ssh;
+        });
+    }
+
+    public FtpConfig getFtp() {
+        return ObjectUtil.defaultIfNull(this.ftp, () -> {
+            this.ftp = new FtpConfig();
+            return ftp;
         });
     }
 
@@ -66,6 +77,44 @@ public class AssetsConfig {
     @Data
     @ConfigurationProperties("jpom.assets.ssh")
     public static class SshConfig {
+
+        /**
+         * 监控频率
+         */
+        private String monitorCron;
+        /**
+         * 禁用监控的分组名 （如果想禁用所有配置 * 即可）
+         */
+        private List<String> disableMonitorGroupName;
+        /**
+         * 是否启用连接失败收敛（连续失败后暂停/停止自动重试），false 时完全按监控频率重试
+         */
+        private Boolean monitorFailGuardEnabled;
+        /**
+         * 连续失败达到该次数后开始退避，默认 3
+         */
+        private Integer monitorFailPauseAfter;
+        /**
+         * 连续失败达到该次数后停止自动重试，等待人工「立即重试」，默认 5
+         */
+        private Integer monitorFailStopAfter;
+        /**
+         * 退避起始间隔（秒），默认 60
+         */
+        private Integer monitorPauseBaseSeconds;
+        /**
+         * 退避间隔上限（秒），默认 1800
+         */
+        private Integer monitorPauseMaxSeconds;
+
+    }
+
+    /**
+     * ftp 配置
+     */
+    @Data
+    @ConfigurationProperties("jpom.assets.ftp")
+    public static class FtpConfig {
 
         /**
          * 监控频率

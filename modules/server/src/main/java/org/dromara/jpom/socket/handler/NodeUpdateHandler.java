@@ -11,7 +11,6 @@ package org.dromara.jpom.socket.handler;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.io.FileUtil;
-import cn.hutool.core.io.IoUtil;
 import cn.hutool.core.io.unit.DataSize;
 import cn.hutool.core.lang.Tuple;
 import cn.hutool.core.map.SafeConcurrentHashMap;
@@ -27,7 +26,13 @@ import org.dromara.jpom.common.forward.NodeForward;
 import org.dromara.jpom.common.forward.NodeUrl;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.common.i18n.I18nThreadUtil;
+import org.dromara.jpom.common.update.AgentEngine;
+import org.dromara.jpom.common.update.AgentPackageInfo;
+import org.dromara.jpom.common.update.AgentPackageResolver;
+import org.dromara.jpom.common.update.AgentUpgradeDiagnostics;
+import org.dromara.jpom.common.update.PackageCheckResult;
 import org.dromara.jpom.configuration.NodeConfig;
+import org.dromara.jpom.configuration.SystemConfig;
 import org.dromara.jpom.func.assets.model.MachineNodeModel;
 import org.dromara.jpom.func.assets.server.MachineNodeServer;
 import org.dromara.jpom.model.AgentFileModel;
@@ -37,6 +42,7 @@ import org.dromara.jpom.permission.ClassFeature;
 import org.dromara.jpom.permission.Feature;
 import org.dromara.jpom.permission.MethodFeature;
 import org.dromara.jpom.permission.SystemPermission;
+import org.dromara.jpom.service.system.AgentPackageService;
 import org.dromara.jpom.service.system.SystemParametersServer;
 import org.dromara.jpom.socket.BaseProxyHandler;
 import org.dromara.jpom.socket.ConsoleCommandOp;
@@ -54,6 +60,11 @@ import java.util.concurrent.ConcurrentMap;
 /**
  * 节点管理控制器
  *
+ * <p>在线升级时会先探测节点运行引擎（Agent /info manifest.engine）：Java 节点继续使用
+ * 系统参数 AgentFileModel.ID 中上传的 Java 升级包；Go 节点使用 Go 升级容器
+ * （agent-go-&lt;version&gt;-upgrade.jar，来源为上传包或下载中心自动下载），
+ * 上传链路复用 /system/upload-jar-sharding* 与 /node_update。</p>
+ *
  * @author lf
  */
 @SystemPermission(superUser = true)
@@ -61,7 +72,14 @@ import java.util.concurrent.ConcurrentMap;
 @Slf4j
 public class NodeUpdateHandler extends BaseProxyHandler {
 
-    private final ConcurrentMap<String, IProxyWebSocket> clientMap = new SafeConcurrentHashMap<>();
+    /**
+     * 浏览器会话 id -> (节点 id -> 节点侧 WS 代理)。
+     * <p>必须按会话隔离：代理的回调闭包绑定了建立它时的浏览器 {@link WebSocketSession}，按节点 id 全局缓存会让
+     * 刷新/重连后的新会话永远收不到节点回包（回包被投递到已关闭的旧会话，日志表现为
+     * “The session has been closed and messages cannot be sent”，在线升级页的实时版本/引擎/平台/打包时间/运行时间
+     * 因此长期为空）。</p>
+     */
+    private final ConcurrentMap<String, ConcurrentMap<String, IProxyWebSocket>> sessionClientMap = new SafeConcurrentHashMap<>();
 
     private static final int CHECK_COUNT = 120;
 
@@ -73,16 +91,20 @@ public class NodeUpdateHandler extends BaseProxyHandler {
     private final SystemParametersServer systemParametersServer;
     private final MachineNodeServer machineNodeServer;
     private final NodeConfig nodeConfig;
+    private final AgentPackageService agentPackageService;
+    private final SystemConfig systemConfig;
 
     public NodeUpdateHandler(MachineNodeServer machineNodeServer,
                              SystemParametersServer systemParametersServer,
-                             NodeConfig nodeConfig) {
+                             NodeConfig nodeConfig,
+                             AgentPackageService agentPackageService,
+                             SystemConfig systemConfig) {
         super(null);
         this.machineNodeServer = machineNodeServer;
         this.systemParametersServer = systemParametersServer;
         this.nodeConfig = nodeConfig;
-        //systemParametersServer = SpringUtil.getBean(SystemParametersServer.class);
-//        nodeService = SpringUtil.getBean(NodeService.class);
+        this.agentPackageService = agentPackageService;
+        this.systemConfig = systemConfig;
     }
 
     @Override
@@ -101,53 +123,104 @@ public class NodeUpdateHandler extends BaseProxyHandler {
 
     }
 
+    /**
+     * 获取当前浏览器会话持有的节点代理容器（按会话隔离，多个标签页互不影响）
+     *
+     * @param session 浏览器会话
+     * @return 节点 id -> 节点代理
+     */
+    private ConcurrentMap<String, IProxyWebSocket> clientMap(WebSocketSession session) {
+        return sessionClientMap.computeIfAbsent(session.getId(), key -> new SafeConcurrentHashMap<>());
+    }
+
+    /**
+     * 释放一个浏览器会话持有的全部节点代理（只影响当前会话）
+     *
+     * @param sessionId 浏览器会话 id
+     */
+    private void releaseSession(String sessionId) {
+        ConcurrentMap<String, IProxyWebSocket> proxyMap = sessionClientMap.remove(sessionId);
+        if (proxyMap == null) {
+            return;
+        }
+        proxyMap.values().forEach(proxy -> {
+            try {
+                proxy.close();
+            } catch (Exception e) {
+                log.error(I18nMessageUtil.get("i18n.close_connection_exception.c855"), e);
+            }
+        });
+    }
+
     private void pullNodeList(WebSocketSession session, String ids) {
         List<String> split = StrUtil.split(ids, StrUtil.COMMA);
         List<MachineNodeModel> nodeModelList = machineNodeServer.listById(split);
-        if (nodeModelList == null) {
+        if (CollUtil.isEmpty(nodeModelList)) {
             this.onError(session, I18nMessageUtil.get("i18n.node_info_not_found.2c8c") + ids);
             return;
         }
+        ConcurrentMap<String, IProxyWebSocket> clientMap = this.clientMap(session);
         for (MachineNodeModel model : nodeModelList) {
-            IProxyWebSocket nodeClient = clientMap.computeIfAbsent(model.getId(), s -> {
+            // 连接节点（连接可能阻塞，放到线程池；回包通过代理回调投递给当前会话）
+            I18nThreadUtil.execute(() -> this.pullVersion(clientMap, session, model));
+        }
+    }
+
+    /**
+     * 建立（或复用）当前会话到节点的 WS 代理，并向节点请求一次实时信息（manifest：引擎/平台/版本/打包时间/运行时间）
+     *
+     * @param clientMap 当前会话的节点代理容器
+     * @param session   浏览器会话
+     * @param model     机器节点
+     */
+    private void pullVersion(ConcurrentMap<String, IProxyWebSocket> clientMap, WebSocketSession session, MachineNodeModel model) {
+        IProxyWebSocket nodeClient;
+        try {
+            nodeClient = clientMap.compute(model.getId(), (key, exist) -> {
+                if (exist != null && exist.isConnected()) {
+                    return exist;
+                }
+                if (exist != null) {
+                    // 已断开（节点重启/隧道重建）：先关闭再重建，避免把后续消息写进死连接
+                    try {
+                        exist.close();
+                    } catch (Exception e) {
+                        log.debug(I18nMessageUtil.get("i18n.close_connection_exception.c855"), e.getMessage());
+                    }
+                }
                 INodeInfo nodeInfo = NodeForward.coverNodeInfo(model);
                 IUrlItem urlItem = NodeForward.parseUrlItem(model, StrUtil.EMPTY, NodeUrl.NodeUpdate, DataContentType.FORM_URLENCODED);
-
                 IProxyWebSocket proxySession = TransportServerFactory.get().websocket(nodeInfo, urlItem);
+                // 回调闭包绑定当前浏览器会话：容器已按会话隔离，不会串到其它标签页
                 proxySession.onMessage(msg -> sendMsg(session, msg));
                 return proxySession;
             });
-            // 连接节点
-            I18nThreadUtil.execute(() -> {
-                try {
-                    if (!nodeClient.isConnected()) {
-                        nodeClient.reconnectBlocking();
-                    }
-                    WebSocketMessageModel command = new WebSocketMessageModel("getVersion", model.getId());
-                    nodeClient.send(command.toString());
-                } catch (Exception e) {
-                    String closeStatusMsg = nodeClient.getCloseStatusMsg();
-                    log.error(I18nMessageUtil.get("i18n.create_plugin_endpoint_connection_failure.30f8"), closeStatusMsg, e);
-                    IProxyWebSocket webSocket = clientMap.remove(model.getId());
-                    IoUtil.close(webSocket);
-                    this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.connect_plugin_failed.e492"), closeStatusMsg, e.getMessage(), model.getId()));
-                }
-            });
+        } catch (Exception e) {
+            log.error(I18nMessageUtil.get("i18n.create_plugin_endpoint_connection_failure.30f8"), model.getName(), e.getMessage(), e);
+            this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.node_live_channel_failed.4f1d"), model.getName(), StrUtil.toStringOrNull(e.getMessage())), model.getId());
+            return;
+        }
+        try {
+            if (!nodeClient.isConnected() && !nodeClient.connectBlocking()) {
+                clientMap.remove(model.getId(), nodeClient);
+                String closeStatusMsg = StrUtil.emptyToDefault(nodeClient.getCloseStatusMsg(), I18nMessageUtil.get("i18n.node_connection_lost.b6c7"));
+                log.error(I18nMessageUtil.get("i18n.create_plugin_endpoint_connection_failure.30f8"), model.getName(), closeStatusMsg);
+                this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.node_live_channel_failed.4f1d"), model.getName(), closeStatusMsg), model.getId());
+                return;
+            }
+            WebSocketMessageModel command = new WebSocketMessageModel("getVersion", model.getId());
+            nodeClient.send(command.toString());
+        } catch (Exception e) {
+            clientMap.remove(model.getId(), nodeClient);
+            log.error(I18nMessageUtil.get("i18n.create_plugin_endpoint_connection_failure.30f8"), model.getName(), e.getMessage(), e);
+            this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.node_live_channel_failed.4f1d"), model.getName(), StrUtil.toStringOrNull(e.getMessage())), model.getId());
         }
     }
 
     @Override
     public void destroy(WebSocketSession session) {
-        clientMap.values().forEach(iProxyWebSocket -> {
-            if (iProxyWebSocket.isConnected()) {
-                try {
-                    iProxyWebSocket.close();
-                } catch (Exception e) {
-                    log.error(I18nMessageUtil.get("i18n.close_connection_exception.c855"), e);
-                }
-            }
-        });
-        clientMap.clear();
+        // 只清理当前会话的节点代理：清空全部会连带断开其它标签页/页面的实时信息通道
+        this.releaseSession(session.getId());
         //
         super.destroy(session);
     }
@@ -165,13 +238,18 @@ public class NodeUpdateHandler extends BaseProxyHandler {
                 updateNode(model, session);
                 break;
             case "heart":
-                for (Map.Entry<String, IProxyWebSocket> entry : clientMap.entrySet()) {
-                    String key = entry.getKey();
-                    IProxyWebSocket iProxyWebSocket = entry.getValue();
-                    try {
-                        iProxyWebSocket.send(model.toString());
-                    } catch (Exception e) {
-                        log.error(I18nMessageUtil.get("i18n.heartbeat_message_forwarding_failed.89cc"), key, e.getMessage());
+                ConcurrentMap<String, IProxyWebSocket> heartbeatMap = this.sessionClientMap.get(session.getId());
+                if (heartbeatMap != null) {
+                    for (Map.Entry<String, IProxyWebSocket> entry : heartbeatMap.entrySet()) {
+                        String key = entry.getKey();
+                        IProxyWebSocket iProxyWebSocket = entry.getValue();
+                        try {
+                            iProxyWebSocket.send(model.toString());
+                        } catch (Exception e) {
+                            // 连接已断开：移除该代理，下一次 getNodeList 会重建，避免心跳一直写死连接
+                            heartbeatMap.remove(key, iProxyWebSocket);
+                            log.warn(I18nMessageUtil.get("i18n.heartbeat_message_forwarding_failed.89cc"), key, e.getMessage());
+                        }
                     }
                 }
                 break;
@@ -215,17 +293,17 @@ public class NodeUpdateHandler extends BaseProxyHandler {
         String protocol = params.getString("protocol");
         boolean http = StrUtil.equalsIgnoreCase(protocol, "http");
         try {
-            AgentFileModel agentFileModel = systemParametersServer.getConfig(AgentFileModel.ID, AgentFileModel.class);
-            //
-            if (agentFileModel == null || !FileUtil.exist(agentFileModel.getSavePath())) {
-                this.onError(session, I18nMessageUtil.get("i18n.agent_jar_not_exist.28ac"));
-                return;
+            // Java 节点升级包保持原有来源（AgentFileModel.ID），Go 节点使用独立的 Go 升级包
+            AgentFileModel javaPackage = agentPackageService.get(AgentEngine.JAVA);
+            // 兼容旧数据：早期手工上传的 Go 容器可能仍保存在 AgentFileModel.ID 中
+            AgentFileModel legacyGoPackage = null;
+            if (javaPackage != null && AgentPackageResolver.isGoContainer(FileUtil.file(javaPackage.getSavePath()))) {
+                legacyGoPackage = javaPackage;
+                javaPackage = null;
             }
-            JsonMessage<Tuple> error = JpomManifest.checkJpomJar(agentFileModel.getSavePath(), Type.Agent, false);
-            if (!error.success()) {
-                this.onError(session, I18nMessageUtil.get("i18n.agent_jar_damaged.74a8") + error.getMsg());
-                return;
-            }
+            // Go 升级包在节点维度按平台选择/自动下载，这里不能提前判定为不存在
+            final AgentFileModel javaPackageFinal = javaPackage;
+            final AgentFileModel legacyGoPackageFinal = legacyGoPackage;
             for (int i = 0; i < ids.size(); i++) {
                 String id = ids.getString(i);
                 MachineNodeModel node = machineNodeServer.getByKey(id);
@@ -233,7 +311,7 @@ public class NodeUpdateHandler extends BaseProxyHandler {
                     this.onError(session, I18nMessageUtil.get("i18n.no_node_specified.fa3d") + id);
                     continue;
                 }
-                I18nThreadUtil.execute(() -> this.updateNodeItem(id, node, session, agentFileModel, http));
+                I18nThreadUtil.execute(() -> this.updateNodeItem(id, node, session, javaPackageFinal, legacyGoPackageFinal, http));
             }
         } catch (Exception e) {
             log.error(I18nMessageUtil.get("i18n.upgrade_failure.4ae2"), e);
@@ -241,7 +319,24 @@ public class NodeUpdateHandler extends BaseProxyHandler {
         }
     }
 
-    private boolean updateNodeItemHttp(MachineNodeModel machineNodeModel, WebSocketSession session, AgentFileModel agentFileModel) throws IOException {
+    /**
+     * 升级后重连失败的提示：等待时长 + 最后错误 + 启停脚本命令（按引擎区分）
+     * <p>升级只保证「新二进制装上并重启一次」，插件端进程是否存活、端口是否在听、
+     * 部署侧是否有 supervisor 兜底都由节点侧决定，所以这里必须给可执行动作，而不是只回「重连失败」。</p>
+     *
+     * @param engine    节点引擎
+     * @param node      节点
+     * @param startAt   开始等待重连的时间戳
+     * @param lastError 最后一次连接错误
+     * @return 提示文案
+     */
+    private String reconnectFailureHint(AgentEngine engine, MachineNodeModel node, long startAt, String lastError) {
+        long waitedSeconds = Math.max(0L, (System.currentTimeMillis() - startAt) / 1000L);
+        log.error(I18nMessageUtil.get("i18n.reconnect_plugin_failure_after_upgrade.73e3") + node.getName() + " waited=" + waitedSeconds + "s", lastError);
+        return AgentUpgradeDiagnostics.reconnectFailure(engine, node.getName(), waitedSeconds, lastError);
+    }
+
+    private boolean updateNodeItemHttp(MachineNodeModel machineNodeModel, WebSocketSession session, AgentFileModel agentFileModel, AgentEngine engine) throws IOException {
         File file = FileUtil.file(agentFileModel.getSavePath());
 
         JsonMessage<String> message = NodeForward.requestSharding(machineNodeModel, NodeUrl.SystemUploadJar, new JSONObject(),
@@ -266,6 +361,8 @@ public class NodeUpdateHandler extends BaseProxyHandler {
             return false;
         }
         // 先等待一会，太快可能还没重启
+        long startAt = System.currentTimeMillis();
+        String lastError = StrUtil.EMPTY;
         ThreadUtil.sleep(INIT_WAIT);
         int retryCount = 0;
         try {
@@ -278,19 +375,23 @@ public class NodeUpdateHandler extends BaseProxyHandler {
                         this.sendMsg(callbackRestartMessage.setData(I18nMessageUtil.get("i18n.restart_completed.42b8")), session);
                         return true;
                     }
+                    lastError = StrUtil.toStringOrNull(jsonMessage.getMsg());
                 } catch (Exception e) {
+                    lastError = e.getMessage();
                     log.debug(I18nMessageUtil.get("i18n.node_connection_failed.8497"), id, e.getMessage());
                 }
             }
-            this.sendMsg(callbackRestartMessage.setData(I18nMessageUtil.get("i18n.reconnect_failure.7c01")), session);
+            // 重连超时：给出等待时长、最后错误与可执行的恢复动作（此前只有一句「重连失败」）
+            this.sendMsg(callbackRestartMessage.setData(this.reconnectFailureHint(engine, machineNodeModel, startAt, lastError)), session);
         } catch (Exception e) {
-            log.error("{}{}", I18nMessageUtil.get("i18n.reconnect_plugin_failure_after_upgrade.73e3"), id, e);
-            this.sendMsg(callbackRestartMessage.setData(I18nMessageUtil.get("i18n.reconnect_plugin_failure.cc6c")), session);
+            log.error(I18nMessageUtil.get("i18n.reconnect_plugin_failure_after_upgrade.73e3") + id, e);
+            this.sendMsg(callbackRestartMessage.setData(this.reconnectFailureHint(engine, machineNodeModel, startAt, e.getMessage())), session);
         }
         return false;
     }
 
-    private boolean updateNodeItemWebSocket(IProxyWebSocket client, String id, WebSocketSession session, AgentFileModel agentFileModel) throws IOException {
+    private boolean updateNodeItemWebSocket(IProxyWebSocket client, MachineNodeModel machineNodeModel, WebSocketSession session, AgentFileModel agentFileModel, AgentEngine engine) throws IOException {
+        String id = machineNodeModel.getId();
         // 发送文件信息
         WebSocketMessageModel webSocketMessageModel = new WebSocketMessageModel("upload", id);
         webSocketMessageModel.setNodeId(id);
@@ -309,6 +410,8 @@ public class NodeUpdateHandler extends BaseProxyHandler {
         WebSocketMessageModel restartMessage = new WebSocketMessageModel("restart", id);
         client.send(restartMessage.toString());
         // 先等待一会，太快可能还没重启
+        long startAt = System.currentTimeMillis();
+        String lastError = client.getCloseStatusMsg();
         ThreadUtil.sleep(INIT_WAIT);
         // 重启后尝试访问插件端，能够连接说明重启完毕
         //WebSocketMessageModel callbackRestartMessage = new WebSocketMessageModel("restart", id);
@@ -320,40 +423,277 @@ public class NodeUpdateHandler extends BaseProxyHandler {
                         this.sendMsg(restartMessage.setData(I18nMessageUtil.get("i18n.restart_completed.42b8")), session);
                         return true;
                     }
+                    lastError = StrUtil.emptyToDefault(client.getCloseStatusMsg(), lastError);
                 } catch (Exception e) {
+                    lastError = e.getMessage();
                     log.debug(I18nMessageUtil.get("i18n.node_connection_failed.8497"), id, e.getMessage());
                 }
                 ThreadUtil.sleep(1000L);
                 ++retryCount;
             }
-            this.sendMsg(restartMessage.setData(I18nMessageUtil.get("i18n.reconnect_failure.7c01")), session);
+            // 重连超时：给出等待时长、最后错误与可执行的恢复动作（此前只有一句「重连失败」）
+            this.sendMsg(restartMessage.setData(this.reconnectFailureHint(engine, machineNodeModel, startAt, lastError)), session);
         } catch (Exception e) {
-            log.error("{}{}", I18nMessageUtil.get("i18n.reconnect_plugin_failure_after_upgrade.73e3"), id, e);
-            this.sendMsg(restartMessage.setData(I18nMessageUtil.get("i18n.reconnect_plugin_failure.cc6c")), session);
+            log.error(I18nMessageUtil.get("i18n.reconnect_plugin_failure_after_upgrade.73e3") + id, e);
+            this.sendMsg(restartMessage.setData(this.reconnectFailureHint(engine, machineNodeModel, startAt, e.getMessage())), session);
         }
         return false;
     }
 
-    private void updateNodeItem(String id, MachineNodeModel node, WebSocketSession session, AgentFileModel agentFileModel, boolean http) {
+    private void updateNodeItem(String id, MachineNodeModel node, WebSocketSession session, AgentFileModel javaPackage, AgentFileModel goPackage, boolean http) {
         try {
-            IProxyWebSocket client = clientMap.get(node.getId());
+            IProxyWebSocket client = this.clientMap(session).get(node.getId());
             if (client == null) {
                 this.onError(session, I18nMessageUtil.get("i18n.plugin_not_initialized.3ea9"), id);
                 return;
             }
-            if (client.isConnected()) {
-                boolean result = http ? this.updateNodeItemHttp(node, session, agentFileModel) : this.updateNodeItemWebSocket(client, id, session, agentFileModel);
-                if (result) {
-                    //
-                    WebSocketMessageModel command = new WebSocketMessageModel("getVersion", node.getId());
-                    client.send(command.toString());
+            if (!client.isConnected() && !client.reconnectBlocking()) {
+                this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.node_live_channel_failed.4f1d"), node.getName(),
+                    StrUtil.emptyToDefault(client.getCloseStatusMsg(), I18nMessageUtil.get("i18n.node_connection_lost.b6c7"))), id);
+                return;
+            }
+            // 探测节点运行引擎、当前版本与运行平台（engine=go 时使用 Go 升级容器）
+            AgentEngine engine;
+            String nodeVersion;
+            String nodeTimeStamp;
+            String nodePlatform = null;
+            try {
+                JsonMessage<Object> infoMessage = NodeForward.request(node, StrUtil.EMPTY, NodeUrl.Info, "nodeId", id);
+                if (!infoMessage.success()) {
+                    this.onError(session, I18nMessageUtil.get("i18n.node_connection_failure.896d") + infoMessage.getMsg(), id);
+                    return;
                 }
-            } else {
-                this.onError(session, I18nMessageUtil.get("i18n.node_connection_lost.b6c7"), id);
+                JSONObject infoData = JSONObject.from(infoMessage.getData());
+                engine = AgentPackageResolver.resolveEngine(infoData);
+                nodeVersion = AgentPackageResolver.resolveVersion(infoData);
+                nodeTimeStamp = AgentPackageResolver.resolveTimeStamp(infoData);
+                if (engine == AgentEngine.GO) {
+                    nodePlatform = AgentPackageResolver.resolvePlatform(infoData);
+                    if (StrUtil.isBlank(nodePlatform) && AgentPackageResolver.hasPlatformInfo(infoData)) {
+                        // 节点上报了平台字段但无法识别（非法 platform/未知 osName）：拒绝自动升级，提示手动上传
+                        JSONObject manifest = AgentPackageResolver.manifest(infoData);
+                        String osName = manifest == null ? StrUtil.EMPTY : StrUtil.nullToEmpty(manifest.getString("osName"));
+                        String arch = manifest == null ? StrUtil.EMPTY : StrUtil.nullToEmpty(manifest.getString("arch"));
+                        this.onError(session, StrUtil.format(I18nMessageUtil.get("i18n.agent_package_platform_unknown.37a6"), osName, arch), id);
+                        return;
+                    }
+                }
+            } catch (Exception e) {
+                log.error(I18nMessageUtil.get("i18n.node_connection_failed.8497"), id, e.getMessage());
+                this.onError(session, I18nMessageUtil.get("i18n.node_connection_failure.896d") + e.getMessage(), id);
+                return;
+            }
+            AgentFileModel packageModel;
+            try {
+                packageModel = this.selectPackageForNode(engine, nodePlatform, nodeVersion, nodeTimeStamp, javaPackage, goPackage);
+            } catch (PackageSelectionException e) {
+                this.onError(session, e.getMessage(), id);
+                return;
+            }
+            boolean result = http ? this.updateNodeItemHttp(node, session, packageModel, engine) : this.updateNodeItemWebSocket(client, node, session, packageModel, engine);
+            if (result) {
+                //
+                WebSocketMessageModel command = new WebSocketMessageModel("getVersion", node.getId());
+                client.send(command.toString());
             }
         } catch (Exception e) {
             log.error("{}{}", I18nMessageUtil.get("i18n.upgrade_failure_with_colon.59f1"), id, e);
             this.onError(session, I18nMessageUtil.get("i18n.node_upgrade_failed.4493") + e.getMessage(), id);
+        }
+    }
+
+    /**
+     * 为节点选择升级包
+     *
+     * <p>Java 节点：保持原有行为，只用 AgentFileModel.ID 中上传的 Java 包（仅额外拦截引擎不匹配）。
+     * Go 节点：按节点平台选择本地 Go 升级容器（同版本但不同平台的包不会被误用），本地包不存在/
+     * 平台不匹配/版本不适用时从下载中心按平台自动下载官方 Go 容器；旧版节点未上报平台时按
+     * linux/amd64 legacy 处理（仅允许 linux/amd64 包，并给出明确提示）。</p>
+     *
+     * @param engine       节点引擎
+     * @param nodePlatform 节点平台（os/arch，null 表示旧版节点未上报）
+     * @param nodeVersion  节点当前版本
+     * @param nodeTimeStamp 节点当前运行包的打包时间（与 {@code nodeVersion} 一起判断「同版本包」）
+     * @param javaPackage  Java 升级包
+     * @param goPackage    兼容旧数据：早期保存到 Java 槽位的 Go 升级包
+     * @return 选中的升级包
+     */
+    private AgentFileModel selectPackageForNode(AgentEngine engine, String nodePlatform, String nodeVersion,
+                                                String nodeTimeStamp, AgentFileModel javaPackage, AgentFileModel goPackage) {
+        if (engine == AgentEngine.JAVA) {
+            String error = this.verifyPackage(javaPackage, engine, null, nodeVersion);
+            if (error != null) {
+                throw new PackageSelectionException(error);
+            }
+            // 服务端预检：本地 Java 包与节点运行版本/打包时间一致时，插件端会回「新包和正在运行的包一致」，
+            // 这里直接给可操作提示（前端也按同一条件禁用更新，但不能只靠前端）
+            String sameVersion = this.sameAsRunningPackage(javaPackage, nodeVersion, nodeTimeStamp);
+            if (sameVersion != null) {
+                throw new PackageSelectionException(sameVersion);
+            }
+            return javaPackage;
+        }
+        String effectivePlatform = AgentPackageResolver.normalizePlatform(nodePlatform);
+        boolean legacyNode = StrUtil.isBlank(effectivePlatform);
+        if (legacyNode) {
+            // 旧版 Go 节点未上报平台：仅允许 linux/amd64（legacy）
+            effectivePlatform = AgentPackageResolver.DEFAULT_PLATFORM;
+            log.warn(I18nMessageUtil.get("i18n.agent_package_platform_legacy.229d"));
+        }
+        // 本地 Go 升级包优先：按节点平台匹配（多架构缓存按平台区分）
+        AgentFileModel localPackage = agentPackageService.get(AgentEngine.GO, effectivePlatform);
+        String localError = null;
+        if (localPackage != null) {
+            localError = this.verifyPackage(localPackage, engine, effectivePlatform, nodeVersion);
+            if (localError == null) {
+                return localPackage;
+            }
+        }
+        // 兼容旧数据：早期手工上传的 Go 容器可能仍保存在 Java 槽位，按平台校验后使用
+        if (goPackage != null) {
+            String legacyError = this.verifyPackage(goPackage, engine, effectivePlatform, nodeVersion);
+            if (legacyError == null) {
+                return goPackage;
+            }
+            if (localError == null) {
+                localError = legacyError;
+            }
+        }
+        // 本地包不存在或版本/平台不适用时，尝试从下载中心按平台下载官方 Go 升级容器
+        try {
+            AgentFileModel remotePackage = agentPackageService.downloadGoPackage(effectivePlatform);
+            String remoteError = this.verifyPackage(remotePackage, engine, effectivePlatform, nodeVersion);
+            if (remoteError != null) {
+                throw new PackageSelectionException(remoteError);
+            }
+            return remotePackage;
+        } catch (PackageSelectionException e) {
+            throw e;
+        } catch (Exception e) {
+            if (localError != null) {
+                throw new PackageSelectionException(localError);
+            }
+            String message = legacyNode
+                ? I18nMessageUtil.get("i18n.agent_package_platform_legacy.229d")
+                : StrUtil.format(I18nMessageUtil.get("i18n.go_agent_package_not_found.e47b"), "<version>");
+            throw new PackageSelectionException(message + "：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 校验升级包（先按旧逻辑 checkJpomJar，再做引擎/平台/版本兼容校验）
+     *
+     * @param packageModel 升级包
+     * @param engine       节点引擎
+     * @param nodePlatform 节点平台（Go 节点使用；Java 节点忽略）
+     * @param nodeVersion  节点当前版本
+     * @return null 表示通过，否则为错误文案
+     */
+    private String verifyPackage(AgentFileModel packageModel, AgentEngine engine, String nodePlatform, String nodeVersion) {
+        if (packageModel == null || StrUtil.isBlank(packageModel.getSavePath()) || !FileUtil.exist(packageModel.getSavePath())) {
+            return I18nMessageUtil.get("i18n.agent_jar_not_exist.28ac");
+        }
+        File file = FileUtil.file(packageModel.getSavePath());
+        AgentPackageInfo packageInfo;
+        try {
+            packageInfo = AgentPackageResolver.inspectPackage(file);
+        } catch (IOException e) {
+            return I18nMessageUtil.get("i18n.agent_jar_damaged.74a8") + e.getMessage();
+        }
+        if (engine == AgentEngine.GO) {
+            // Go 节点：升级包必须是 Go 升级容器，按容器结构校验（不依赖旧 Server 的 Main-Class 加载检查）
+            if (!packageInfo.isGoContainer()) {
+                return this.buildCheckMessage(PackageCheckResult.ENGINE_MISMATCH, packageInfo, engine, nodePlatform, nodeVersion);
+            }
+            PackageCheckResult result = AgentPackageResolver.verify(packageInfo, engine, nodePlatform, nodeVersion, systemConfig.isAllowedDowngrade());
+            if (result != PackageCheckResult.OK) {
+                return this.buildCheckMessage(result, packageInfo, engine, nodePlatform, nodeVersion);
+            }
+            // 平台已匹配：要求容器内存在该平台的可执行文件；legacy 容器（未声明 platform）保持旧结构校验
+            String containerError = StrUtil.isBlank(AgentPackageResolver.normalizePlatform(packageInfo.getPlatform()))
+                ? AgentPackageResolver.validateGoContainer(file)
+                : AgentPackageResolver.validateGoContainer(file, nodePlatform);
+            if (containerError != null) {
+                return StrUtil.format(I18nMessageUtil.get("i18n.invalid_go_agent_upgrade_container.0755"), containerError);
+            }
+            return null;
+        }
+        // Java 节点保持原有行为；额外拦截误上传的 Go 容器（避免 Java Agent 安装成坏包）
+        if (packageInfo.isGoContainer()) {
+            return this.buildCheckMessage(PackageCheckResult.ENGINE_MISMATCH, packageInfo, engine, nodePlatform, nodeVersion);
+        }
+        JsonMessage<Tuple> error = JpomManifest.checkJpomJar(file.getAbsolutePath(), Type.Agent, false);
+        if (!error.success()) {
+            return I18nMessageUtil.get("i18n.agent_jar_damaged.74a8") + error.getMsg();
+        }
+        return null;
+    }
+
+
+    /**
+     * 校验本地升级包是否与节点运行中的包完全一致（版本 + 打包时间）
+     *
+     * <p>Java 节点此前把「同版本包」原样推给插件端，由插件端回「新包和正在运行的包一致」，
+     * 页面只看到这一句、不知道要先换包。这里在服务端给出可操作提示（前端也按同一条件禁用，但不能只靠前端）。</p>
+     *
+     * @param packageModel  本地升级包
+     * @param nodeVersion   节点当前版本
+     * @param nodeTimeStamp 节点当前运行包的打包时间
+     * @return null 表示可以升级，否则为可操作提示
+     */
+    private String sameAsRunningPackage(AgentFileModel packageModel, String nodeVersion, String nodeTimeStamp) {
+        if (packageModel == null || StrUtil.isBlank(packageModel.getSavePath())) {
+            return null;
+        }
+        try {
+            AgentPackageInfo packageInfo = AgentPackageResolver.inspectPackage(FileUtil.file(packageModel.getSavePath()));
+            String packageVersion = AgentPackageResolver.normalizeVersion(packageInfo.getVersion());
+            String runningVersion = AgentPackageResolver.normalizeVersion(nodeVersion);
+            if (StrUtil.isBlank(packageVersion) || StrUtil.isBlank(runningVersion)) {
+                return null;
+            }
+            boolean sameVersion = StrUtil.equals(runningVersion, packageVersion);
+            // 旧版插件端未上报打包时间时只按版本判断（与插件端 checkJpomJar 的语义保持一致）
+            boolean sameTimeStamp = StrUtil.isBlank(nodeTimeStamp) || StrUtil.equals(packageInfo.getTimeStamp(), nodeTimeStamp);
+            if (sameVersion && sameTimeStamp) {
+                return StrUtil.format(I18nMessageUtil.get("i18n.agent_package_java_same_as_running.e5c8"), packageVersion);
+            }
+        } catch (Exception e) {
+            log.warn("{} {}", I18nMessageUtil.get("i18n.parse_jar.a26e"), e.getMessage());
+        }
+        return null;
+    }
+
+    private String buildCheckMessage(PackageCheckResult result, AgentPackageInfo packageInfo, AgentEngine engine, String nodePlatform, String nodeVersion) {
+        switch (result) {
+            case OK:
+                return null;
+            case ENGINE_MISMATCH:
+                return StrUtil.format(I18nMessageUtil.get("i18n.agent_package_engine_mismatch.6325"),
+                    engine.getDisplay(), packageInfo.getEngine().getDisplay());
+            case PLATFORM_MISMATCH: {
+                String nodePlatformDisplay = StrUtil.blankToDefault(AgentPackageResolver.normalizePlatform(nodePlatform),
+                    AgentPackageResolver.DEFAULT_PLATFORM);
+                String packagePlatformDisplay = StrUtil.blankToDefault(AgentPackageResolver.normalizePlatform(packageInfo.getPlatform()), "legacy");
+                String message = StrUtil.format(I18nMessageUtil.get("i18n.agent_package_platform_mismatch.a42e"),
+                    nodePlatformDisplay, packagePlatformDisplay);
+                if (StrUtil.isBlank(nodePlatform)) {
+                    // 旧版节点未上报平台：补充 legacy 限制提示
+                    message = I18nMessageUtil.get("i18n.agent_package_platform_legacy.229d") + "；" + message;
+                }
+                return message;
+            }
+            case SAME_VERSION:
+                return I18nMessageUtil.get("i18n.new_package_same_as_running_package.e25a");
+            case MIN_VERSION:
+                return StrUtil.format(I18nMessageUtil.get("i18n.incompatible_program_versions.5291"),
+                    nodeVersion, packageInfo.getMinVersion());
+            case DOWNGRADE:
+                return I18nMessageUtil.get("i18n.online_upgrade_cannot_downgrade.d419");
+            case INVALID_PACKAGE:
+            default:
+                return StrUtil.format(I18nMessageUtil.get("i18n.invalid_go_agent_upgrade_container.0755"),
+                    packageInfo.getFileName());
         }
     }
 
@@ -367,12 +707,28 @@ public class NodeUpdateHandler extends BaseProxyHandler {
      * @return json
      */
     private String getAgentVersion() {
-        AgentFileModel agentFileModel = systemParametersServer.getConfig(AgentFileModel.ID, AgentFileModel.class, agentFileModel1 -> {
-            if (agentFileModel1 == null || !FileUtil.exist(agentFileModel1.getSavePath())) {
-                return AgentFileModel.EMPTY;
-            }
-            return agentFileModel1;
-        });
-        return agentFileModel == null ? null : JSONObject.toJSONString(agentFileModel);
+        AgentFileModel agentFileModel = agentPackageService.get(AgentEngine.JAVA);
+        AgentEngine engine = AgentEngine.JAVA;
+        if (agentFileModel == null) {
+            // 没有 Java 包时展示 Go 升级包版本（混合集群/纯 Go 集群的界面提示）
+            agentFileModel = agentPackageService.get(AgentEngine.GO);
+            engine = AgentEngine.GO;
+        }
+        if (agentFileModel == null) {
+            return null;
+        }
+        JSONObject jsonObject = JSONObject.from(agentFileModel);
+        // 升级页需要展示引擎/平台/包类型（AgentFileModel 本身没有 engine 字段，这里补充）
+        jsonObject.put("engine", engine.getName());
+        return jsonObject.toJSONString();
+    }
+
+    /**
+     * 升级包选择失败（错误文案已经国际化）
+     */
+    private static class PackageSelectionException extends RuntimeException {
+        PackageSelectionException(String message) {
+            super(message);
+        }
     }
 }

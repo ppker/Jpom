@@ -91,6 +91,25 @@ public abstract class BaseWorkspaceService<T extends BaseWorkspaceModel> extends
     }
 
     /**
+     * 根据主键ID + 请求信息查询，查不到时抛业务异常（405「数据不存在」）而不是把 null 交给调用方
+     * <p>
+     * 收口点：生成触发器地址一族接口（构建 / 脚本 / SSH 命令 / 节点项目等）统一走这里。
+     * 历史上只修了节点项目一处，其余同类入口仍直接解引用 null，被全局异常处理器回 500；
+     * 因此这里收口成「取不到即抛业务异常」，新增同类入口一律复用本方法，不要再各自解引用。
+     * </p>
+     *
+     * @param keyValue 主键ID
+     * @param request  请求
+     * @param message  不存在时的提示文案（i18n）
+     * @return 非 null 实体
+     */
+    public T getByKeyOrThrow(String keyValue, HttpServletRequest request, String message) {
+        T item = this.getByKey(keyValue, request);
+        Assert.notNull(item, message);
+        return item;
+    }
+
+    /**
      * 根据主键ID + 请信息查询
      *
      * @param keyValue ID
@@ -113,6 +132,25 @@ public abstract class BaseWorkspaceService<T extends BaseWorkspaceModel> extends
     public T getByKey(String keyValue, HttpServletRequest request, boolean fill) {
         String workspace = this.getCheckUserWorkspace(request);
         return super.getByKey(keyValue, fill, entity -> entity.set("workspaceId", workspace));
+    }
+
+    /**
+     * 根据主键ID + 工作空间ID查询
+     * <p>
+     * 供脱离请求上下文的后台线程（发布任务执行、定时任务恢复等）复用请求期已经校验过的工作空间：
+     * 只按主键查询会把其他工作空间的数据一并返回，调用方无法判断归属，因此这里强制带上工作空间条件。
+     * 工作空间为空时直接返回 null，避免退化成无条件的全表查询。
+     * </p>
+     *
+     * @param keyValue    主键ID
+     * @param workspaceId 工作空间ID
+     * @return data
+     */
+    public T getByKeyAndWorkspace(String keyValue, String workspaceId) {
+        if (StrUtil.hasEmpty(keyValue, workspaceId)) {
+            return null;
+        }
+        return super.getByKey(keyValue, true, entity -> entity.set("workspaceId", workspaceId));
     }
 
     /**
@@ -165,7 +203,8 @@ public abstract class BaseWorkspaceService<T extends BaseWorkspaceModel> extends
         Map<String, String> paramMap = ServletUtil.getParamMap(request);
         String workspaceId = this.getCheckUserWorkspace(request);
         //Assert.hasText(workspaceId, "此接口需要传workspaceId！");
-        paramMap.put("workspaceId", workspaceId);
+        // 强制条件优先：先剔除客户端传入的同字段参数（workspaceId:in / %workspaceId% 等），再注入服务端校验过的空间
+        putForcedFilter(paramMap, "workspaceId", workspaceId);
         return super.listPage(paramMap);
     }
 

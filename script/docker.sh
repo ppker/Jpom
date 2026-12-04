@@ -9,8 +9,11 @@
 # See the Mulan PSL v2 for more details.
 #
 
+
 #-----------------------------------------------------------
-# 此脚本用于每次发布 docker 镜像
+# 历史本机手工推送到 Docker Hub/Aliyun 的兜底脚本。
+# 正常发版由 GitHub Actions 发布，见 .github/workflows/docker-publish.yml；
+# `release.sh --docker-local` 走等价命令（本机 buildx 兜底）。
 #-----------------------------------------------------------
 
 # https://hub.docker.com/r/jpomdocker/jpom
@@ -18,12 +21,12 @@
 # docker buildx create --use
 
 # 服务端
-docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t jpomdocker/jpom:2.11.12 -t jpomdocker/jpom:latest -f ./modules/server/DockerfileRelease --push .
+docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t jpomdocker/jpom:2.11.16 -t jpomdocker/jpom:latest -f ./modules/server/DockerfileRelease --push .
 
 # 插件端
-docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t jpomdocker/jpom-agent:2.11.12 -t jpomdocker/jpom-agent:latest -f ./modules/agent/DockerfileRelease --push .
+docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t jpomdocker/jpom-agent:2.11.16 -t jpomdocker/jpom-agent:latest -f ./modules/agent/DockerfileRelease --push .
 
-docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t registry.cn-chengdu.aliyuncs.com/jpomdocker/jpom:2.11.12 -t registry.cn-chengdu.aliyuncs.com/jpomdocker/jpom:latest -f ./modules/server/DockerfileRelease --push .
+docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le -t registry.cn-chengdu.aliyuncs.com/jpomdocker/jpom:2.11.16 -t registry.cn-chengdu.aliyuncs.com/jpomdocker/jpom:latest -f ./modules/server/DockerfileRelease --push .
 
 
 
@@ -32,7 +35,7 @@ docker buildx build --platform linux/amd64,linux/arm64,linux/ppc64le,linux/arm64
 #docker buildx build --platform linux/amd64,linux/arm64 -t jpomdocker/jpom:latest -f ./modules/server/DockerfileRelease --push .
 
 # docker logs --tail="100" jpom-server
-# docker run -d -p 2122:2122 --name jpom-server -v /etc/localtime:/etc/localtime:ro -v jpom-server-vol:/usr/local/jpom-server jpomdocker/jpom:mac-arm-2.11.12.1
+# docker run -d -p 2122:2122 --name jpom-server -v /etc/localtime:/etc/localtime:ro -v jpom-server-vol:/usr/local/jpom-server jpomdocker/jpom:mac-arm-2.11.16.1
 # docker run -d -p 2122:2122 --name jpom-server -v D:/home/jpom-server/logs:/usr/local/jpom-server/logs -v D:/home/jpom-server/data:/usr/local/jpom-server/data -v D:/home/jpom-server/conf:/usr/local/jpom-server/conf jpomdocker/jpom
 # docker stop jpom-server
 # docker rm jpom-server

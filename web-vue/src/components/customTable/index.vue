@@ -1,3 +1,14 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <div class="custom-table">
     <!-- class="custom-table__box" -->
@@ -91,7 +102,7 @@
                           >
                             <VerticalLeftOutlined v-if="!!item.fixed" class="custom-column-list__icon" />
                             <HolderOutlined v-else class="custom-column-list__icon" />
-                            <a-checkbox :value="item.dataIndex" :disabled="!!item.fixed">
+                            <a-checkbox :value="String(item.dataIndex)" :disabled="!!item.fixed">
                               {{ item.title }}
                             </a-checkbox>
                             <a-divider style="margin: 2px 0" />
@@ -222,8 +233,8 @@ export default defineComponent({
     const countdownSwitch = ref(isAutoRefresh !== -1 ? isAutoRefresh : props.defaultAutoRefresh)
     const countdownNumber = ref(0)
     const countDownFinish = () => {
-      if (props.activePage) {
-        // 仅当页面处于活跃才components.customTable.index.b76d94e0
+      // 仅当页面处于活跃且浏览器标签页可见时才自动刷新，避免后台标签持续请求
+      if (props.activePage && document.visibilityState !== 'hidden') {
         emit('refresh', 'silence')
       }
       countdownNumber.value = getCountdown()
@@ -377,7 +388,7 @@ export default defineComponent({
           storageService.setColumnConfig(
             customColumnList.value.map((item) => {
               return {
-                key: item.dataIndex,
+                key: String(item.dataIndex),
                 checked: item.checked
               } as CatchStorageType
             })

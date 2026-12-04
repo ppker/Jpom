@@ -27,6 +27,12 @@ import org.dromara.jpom.util.JvmUtil;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
 
 /**
  * agent 端授权账号信息
@@ -57,6 +63,22 @@ public class AgentAuthorize {
 
     public String getAuthorize() {
         return null;
+    }
+
+    /**
+     * 反向隧道握手时上报给服务端的授权摘要（sha1(账号@密码)）。
+     * <p>
+     * 与 {@link #getAuthorize()} 的「不对外暴露」约定区分：这里只交给**已通过全局连接密钥 + HMAC 校验**
+     * 的服务端，用于自动注册机器资产时补齐通讯凭据摘要，不包含明文密码；本地任何接口都不会返回该值。
+     *
+     * @return 授权摘要，未初始化时返回 null
+     */
+    public String tunnelAuthToken() {
+        if (StrUtil.isEmpty(this.authorize) && StrUtil.isNotEmpty(this.agentName) && StrUtil.isNotEmpty(this.agentPwd)) {
+            // 兜底：隧道启动早于 AgentConfig#afterPropertiesSet 时也能给出摘要（同一算法，纯派生值）
+            this.authorize = SecureUtil.sha1(this.agentName + "@" + this.agentPwd);
+        }
+        return this.authorize;
     }
 
 
@@ -91,7 +113,8 @@ public class AgentAuthorize {
             String oldAgentPwd = autoUser.getAgentPwd();
             if (StrUtil.isNotEmpty(oldAgentPwd)) {
                 this.agentPwd = oldAgentPwd;
-                log.info("Already authorized account:{} password:{} Authorization information storage location：{}", this.agentName, this.agentPwd, FileUtil.getAbsolutePath(path));
+                restrictFilePermission(path);
+                log.info("Already authorized account:{} Authorization information storage location：{}", this.agentName, FileUtil.getAbsolutePath(path));
                 return;
             }
         }
@@ -101,7 +124,31 @@ public class AgentAuthorize {
         autoUser.setAgentPwd(this.agentPwd);
         // 写入文件中
         JsonFileUtil.saveJson(path, autoUser.toJson());
-        log.info("Automatically generate authorized account:{}  password:{}  Authorization information storage location：{}", this.agentName, this.agentPwd, FileUtil.getAbsolutePath(path));
+        restrictFilePermission(path);
+        log.info("Automatically generate authorized account:{}  Authorization information storage location：{}", this.agentName, FileUtil.getAbsolutePath(path));
+    }
+
+    /**
+     * 收紧授权信息文件权限，避免同机其他用户直接读取明文密码
+     * <p>
+     * 非 POSIX 文件系统（如 Windows）不支持时忽略
+     *
+     * @param file 授权信息文件
+     */
+    private static void restrictFilePermission(File file) {
+        if (file == null || !file.isFile()) {
+            return;
+        }
+        Path path = file.toPath();
+        try {
+            if (Files.getFileAttributeView(path, PosixFileAttributeView.class) == null) {
+                return;
+            }
+            Set<PosixFilePermission> permissions = PosixFilePermissions.fromString("rw-------");
+            Files.setPosixFilePermissions(path, permissions);
+        } catch (Exception e) {
+            log.warn("Failed to restrict authorization information file permission: {}", FileUtil.getAbsolutePath(file), e);
+        }
     }
 
     public void init(JpomApplication configBean) {

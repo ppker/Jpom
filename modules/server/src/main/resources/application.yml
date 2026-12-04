@@ -8,6 +8,7 @@
 # See the Mulan PSL v2 for more details.
 #
 
+
 jpom:
   # jpom 数据存储路径, 如果调试模式运行默认路径为【${user.home}/jpom/】,安装运行默认为jar包文件的父级
   path:
@@ -30,6 +31,23 @@ jpom:
     upload-file-concurrent: 2
     # web socket 消息最大长度
     web-socket-message-size-limit: 5MB
+  agent:
+    # 反向连接隧道：插件端主动连接服务端（服务端无需能直连插件端）
+    tunnel:
+      # 连接密钥，配置后启用 /agent/tunnel 端点；留空则保持正向拉取模式
+      key:
+      # 未注册节点是否允许自动注册（默认 false：直接拒绝）
+      allow-auto-register: false
+      # 心跳间隔（秒）
+      heartbeat-seconds: 5
+      # 连续未收到 PONG 的次数上限
+      max-missed-pong: 3
+      # 下发插件端的并发处理上限
+      max-concurrency: 16
+      # 建连后等待 HELLO 的超时（秒）
+      hello-timeout-seconds: 30
+      # 插件端主动推送的节点状态允许的最大年龄（秒），超过视为节点不再上报
+      push-max-age-seconds: 90
   system:
     # cron 定时器是否开启匹配秒
     timer-match-second: false
@@ -60,9 +78,16 @@ jpom:
     token-expired: 24
     #登录token失效后自动续签时间（单位：分钟），默认为60，不自动续签
     token-renewal: 60
-    # jwt 签名(加密)的key 长度建议控制到 16位
+    # jwt 签名(加密)的key，建议使用至少 32 位随机字符串。
+    # 留空时首次启动会自动生成随机密钥并保存到 data/.jwt-key；集群部署请显式配置相同值。
     token-jwt-key:
   web:
+    # 受信任的反向代理地址（IP 或 CIDR，逗号分隔）。只有来源地址命中此列表时才读取 X-Forwarded-For/X-Real-IP；
+    # 默认仅信任本机回环（127.0.0.1/32、::1/128）。反向代理在其他机器时请配置为代理地址。
+    trusted-proxies: 127.0.0.1/32,::1/128
+    # WebSocket 允许的来源（Origin）白名单，可填完整 origin 或主机名，例如：https://jpom.example.com,jpom.example.com
+    # 反向代理改写 Host 且未透传 X-Forwarded-Host 时，浏览器 Origin 与 Host 不匹配会导致「在线升级」等 WS 被拒绝
+    allowed-origins:
     # 前端接口 超时时间 单位秒(最小 5 秒)
     api-timeout: 20
     # 禁用登录图形验证码 （一般用于服务器没有字体或者开启了两步验证后才关闭图形验证码）
@@ -74,7 +99,7 @@ jpom:
   # 查看日志时初始读取最后多少行（默认10，0不读取）
   init-read-line: 10
   db:
-    # 数据库默认 支持 ：H2、MYSQL、MARIADB、POSTGRESQL
+    # 数据库默认 支持 ：H2、MYSQL、MARIADB、POSTGRESQL、DAMENG
     mode: H2
     # 日志存储条数，将自动清理旧数据,配置小于等于零则不清理
     log-storage-count: 10000
@@ -96,7 +121,9 @@ jpom:
     max-wait: 10
     min-idle: 1
     show-sql: false
-  # 构建相关配置
+    # 表名前缀
+  #    table-prefix: jpom_
+  # 构建相关配置s
   build:
     # 最多保存多少份历史记录
     max-history-count: 1000
@@ -110,6 +137,8 @@ jpom:
     pool-wait-queue: 10
     # 日志显示 压缩折叠显示进度比例 范围 1-100
     log-reduce-progress-ratio: 5
+    # 构建节点派发配额的排队上限（分钟）：机器资产「构建并发上限」占满后等待多久再判失败，0 表示不排队
+    node-wait-minutes: 30
   fileStorage:
     # 文件中心存储路径
     save-pah:
@@ -127,12 +156,26 @@ jpom:
       monitor-cron: 0 0/1 * * * ?
       disable-monitor-group-name:
         - 禁用监控
+    # ftp 资产
+    ftp:
+      # 监控频率
+      monitor-cron: 0 0/1 * * * ?
+      # 指定分组不启用监控功能（如果想禁用所有配置 * 即可）
+      disable-monitor-group-name:
+        - 禁用监控
     docker:
       monitor-cron: 0 0/1 * * * ?
 server:
   #运行端口号
   port: 2122
   #  address: 127.0.0.1
+  # Gitea/Gogs 的 GET webhook 会把 push JSON 作为 ?payload= 拼进 URL，超过 Tomcat 默认请求行/请求头
+  # 上限（8KB）时会在进入 Spring 之前直接返回 400（Gitee IDG4PT），这里放宽到 64KB。
+  # 注意：Spring Boot 2.7 的属性名是根级 server.max-http-header-size（默认 8KB），不是 server.tomcat.*，
+  # 放到 server.tomcat 下会被静默忽略；升级 Boot 3.x 后改名为 server.max-http-request-header-size。
+  # 安全边界：仅放宽单个请求行/请求头的大小上限，不影响业务鉴权与参数校验；普通请求行为不变。
+  # 反向代理场景请在代理侧同步限制请求头大小，避免把头大小上限放大成攻击面。
+  max-http-header-size: 65536
   servlet:
     session:
       cookie:
@@ -154,10 +197,11 @@ server:
     connection-timeout: 10M
 
 spring:
-  #  profiles:
-  #    active: mysql
-  #    active: mariadb
-  #    active: postgresql
+  profiles:
+    #    active: mysql
+    #    active: mariadb
+    #    active: postgresql
+    #    active: dameng
 
   web:
     resources:

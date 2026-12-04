@@ -415,24 +415,45 @@ public class DockerBuild implements AutoCloseable {
     private void buildRunOn(DockerClient dockerClient, String runsOn, String image, File tempDir, LogRecorder logRecorder) {
         try {
             dockerClient.inspectImageCmd(image).exec();
-        } catch (NotFoundException e) {
-            HashSet<String> tags = new HashSet<>();
-            tags.add(image);
-            try {
-                File file = plugin.getResourceToFile(String.format("runs/%s/" + DockerUtil.DOCKER_FILE, runsOn), tempDir);
-                Assert.notNull(file, I18nMessageUtil.get("i18n.unsupported_prefix.4f8c") + runsOn);
-                dockerClient.buildImageCmd(file)
-                    .withTags(tags)
-                    .exec(new ResultCallback.Adapter<BuildResponseItem>() {
-                        @Override
-                        public void onNext(BuildResponseItem object) {
-                            String responseItem = DockerUtil.parseResponseItem(object);
-                            logRecorder.append(responseItem);
-                        }
-                    }).awaitCompletion();
-            } catch (InterruptedException ex) {
-                logRecorder.error(I18nMessageUtil.get("i18n.build_runs_on_image_interrupted.00fd"), ex);
-            }
+            // 镜像已经存在，无需构建
+            return;
+        } catch (NotFoundException ignored) {
+            // 镜像不存在，需要构建
+        }
+        File file = plugin.getResourceToFile(String.format("runs/%s/" + DockerUtil.DOCKER_FILE, runsOn), tempDir);
+        // 原来只回「当前还不支持：<runsOn>」，既不说清 runsOn 是什么，也不给可用的取值（BUGS B-030）。
+        // runsOn 是镜像后缀：插件端用 jpomdocker/runs_<runsOn> 作为基础镜像，缺镜像时再找内置 Dockerfile。
+        Assert.notNull(file, I18nMessageUtil.get("i18n.runs_on_image_missing_hint.9c4d")
+            + image + I18nMessageUtil.get("i18n.runs_on_image_missing_hint_tail.2b7a") + runsOn
+            + I18nMessageUtil.get("i18n.runs_on_image_missing_example.5e8f"));
+        HashSet<String> tags = new HashSet<>();
+        tags.add(image);
+        String errorMessage = String.format(I18nMessageUtil.get("i18n.build_runs_on_image_failed.0568"), image);
+        try {
+            dockerClient.buildImageCmd(file)
+                .withTags(tags)
+                .exec(new ResultCallback.Adapter<BuildResponseItem>() {
+                    @Override
+                    public void onNext(BuildResponseItem object) {
+                        String responseItem = DockerUtil.parseResponseItem(object);
+                        logRecorder.append(responseItem);
+                    }
+                }).awaitCompletion();
+        } catch (InterruptedException ex) {
+            logRecorder.error(I18nMessageUtil.get("i18n.build_runs_on_image_interrupted.00fd"), ex);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(errorMessage, ex);
+        } catch (RuntimeException ex) {
+            // 构建命令执行异常时给出明确错误信息，避免后续流程只能看到 404 No such image
+            logRecorder.error(errorMessage, ex);
+            throw new IllegalStateException(errorMessage, ex);
+        }
+        // 构建结束后再次校验镜像是否存在，避免构建失败后继续创建容器（只会报 404 No such image）
+        try {
+            dockerClient.inspectImageCmd(image).exec();
+        } catch (NotFoundException ex) {
+            logRecorder.error(errorMessage, ex);
+            throw new IllegalStateException(errorMessage, ex);
         }
     }
 

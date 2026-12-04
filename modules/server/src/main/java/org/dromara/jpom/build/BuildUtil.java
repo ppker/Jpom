@@ -21,6 +21,7 @@ import org.dromara.jpom.common.ServerConst;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.model.data.BuildInfoModel;
 import org.dromara.jpom.model.data.RepositoryModel;
+import org.dromara.jpom.util.LogRecorder;
 import org.springframework.util.Assert;
 
 import java.io.File;
@@ -75,6 +76,15 @@ public class BuildUtil {
         return FileUtil.file(BuildUtil.getBuildDataFile(id), "source");
     }
 
+    /**
+     * 不落盘的空日志（合成上下文里没有历史记录时使用）
+     *
+     * @return 日志记录器
+     */
+    public static LogRecorder emptyLogRecorder() {
+        return LogRecorder.builder().file(FileUtil.file(FileUtil.getTmpDirPath(), "jpom-empty-build.log")).build();
+    }
+
     public static File getBuildDataDir() {
         return FileUtil.file(JpomApplication.getInstance().getDataPath(), "build");
     }
@@ -102,7 +112,8 @@ public class BuildUtil {
             return null;
         }
         File result = FileUtil.file(getBuildDataFile(buildModelId), "history", BuildInfoModel.getBuildIdStr(buildId), "result");
-        return FileUtil.file(result, resultFile);
+        // 使用解析后的路径，避免 Windows 盘符/冒号等绝对路径字符直接拼接到子路径导致路径非法（Illegal char <:>）
+        return FileUtil.file(result, resultDirFileAction.getPath());
     }
 
     /**

@@ -61,6 +61,14 @@ import java.util.stream.Collectors;
 @Slf4j
 public class StaticFileStorageService extends BaseDbService<StaticFileStorageModel> implements IAsyncLoad, Task, Watcher, DisposableBean, ITriggerToken {
 
+    @Override
+    public void updateTriggerToken(String id, String triggerToken) {
+        StaticFileStorageModel update = new StaticFileStorageModel();
+        update.setId(id);
+        update.setTriggerToken(triggerToken);
+        this.updateById(update);
+    }
+
     private final FileStorageConfig fileStorageConfig;
     private final WorkspaceService workspaceService;
     private final OutGivingWhitelistService outGivingWhitelistService;
@@ -101,8 +109,8 @@ public class StaticFileStorageService extends BaseDbService<StaticFileStorageMod
         if (CollUtil.isEmpty(staticDir)) {
             return new PageResultDto<>(1, 1, 0);
         }
-        paramMap.remove("staticDir");
-        paramMap.put("staticDir:in", CollUtil.join(staticDir, ","));
+        // 强制条件优先：剔除客户端传入的 staticDir 同字段参数（staticDir / %staticDir% 等），再注入空间白名单目录
+        putForcedFilter(paramMap, "staticDir:in", CollUtil.join(staticDir, ","));
         return super.listPage(paramMap, true);
     }
 

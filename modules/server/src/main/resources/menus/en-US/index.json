@@ -14,6 +14,10 @@
         "id": "nodeList"
       },
       {
+        "title": "SSH Project",
+        "id": "sshProjectList"
+      },
+      {
         "title": "List of projects",
         "id": "projectSearch"
       },
@@ -52,6 +56,10 @@
       {
         "id": "buildHistory",
         "title": "Building History"
+      },
+      {
+        "id": "pipelineList",
+        "title": "Pipeline"
       }
     ]
   },
@@ -65,12 +73,20 @@
         "id": "sshList"
       },
       {
+        "title": "SSH Tunnel",
+        "id": "sshTunnelList"
+      },
+      {
         "title": "Command Management",
         "id": "commandList"
       },
       {
         "title": "Command execution record",
         "id": "commandLogList"
+      },
+      {
+        "title": "Session Replay",
+        "id": "sshSessionList"
       }
     ]
   },
@@ -165,7 +181,8 @@
       },
       {
         "id": "netTools",
-        "title": "network tools"
+        "title": "network tools",
+        "role": "system"
       },
       {
         "id": "cronTools",

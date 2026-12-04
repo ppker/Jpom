@@ -14,6 +14,10 @@
         "id": "nodeList"
       },
       {
+        "title": "SSH 项目",
+        "id": "sshProjectList"
+      },
+      {
         "title": "项目列表",
         "id": "projectSearch"
       },
@@ -52,6 +56,10 @@
       {
         "id": "buildHistory",
         "title": "构建历史"
+      },
+      {
+        "id": "pipelineList",
+        "title": "流水线"
       }
     ]
   },
@@ -65,12 +73,31 @@
         "id": "sshList"
       },
       {
+        "title": "SSH 隧道",
+        "id": "sshTunnelList"
+      },
+      {
         "title": "命令管理",
         "id": "commandList"
       },
       {
         "title": "命令执行记录",
         "id": "commandLogList"
+      },
+      {
+        "title": "会话回看",
+        "id": "sshSessionList"
+      }
+    ]
+  },
+  {
+    "title": "FTP管理",
+    "icon_v3": "code",
+    "id": "ftpManager",
+    "childs": [
+      {
+        "title": "FTP列表",
+        "id": "ftpList"
       }
     ]
   },
@@ -165,7 +192,8 @@
       },
       {
         "id": "netTools",
-        "title": "网络工具"
+        "title": "网络工具",
+        "role": "system"
       },
       {
         "id": "cronTools",

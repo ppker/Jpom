@@ -16,12 +16,12 @@
     <parent>
         <artifactId>jpom-parent</artifactId>
         <groupId>org.dromara.jpom</groupId>
-        <version>2.11.12</version>
+        <version>2.11.16</version>
         <relativePath>../../pom.xml</relativePath>
     </parent>
     <modelVersion>4.0.0</modelVersion>
     <artifactId>agent</artifactId>
-    <version>2.11.12</version>
+    <version>2.11.16</version>
     <name>Jpom Agent</name>
     <properties>
         <start-class>org.dromara.jpom.JpomAgentApplication</start-class>
@@ -33,6 +33,13 @@
         <dependency>
             <groupId>org.dromara.jpom</groupId>
             <artifactId>common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- 反向建连隧道（插件端主动连接服务端） -->
+        <dependency>
+            <groupId>org.dromara.jpom.agent-transport</groupId>
+            <artifactId>agent-transport-tunnel-ws</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -195,8 +202,9 @@
                                     <directory>${project.build.directory}</directory>
                                     <includes>
                                         <include>*.jar</include>
-                                        <include>*.zip</include>
                                         <include>*.tar.gz</include>
+                                        <!-- *.zip 仅过渡期兼容（2.12.0 起发布包只产 tar.gz，旧版客户端在线升级需要 zip 时由 legacy-zip.sh 生成） -->
+                                        <include>*.zip</include>
                                     </includes>
                                 </fileSet>
                             </fileSets>

@@ -23,7 +23,6 @@ import com.alibaba.fastjson2.JSONValidator;
 import com.jcraft.jsch.ChannelShell;
 import com.jcraft.jsch.JSchException;
 import com.jcraft.jsch.Session;
-import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.common.i18n.I18nThreadUtil;
@@ -35,14 +34,18 @@ import org.dromara.jpom.permission.Feature;
 import org.dromara.jpom.permission.MethodFeature;
 import org.dromara.jpom.service.dblog.SshTerminalExecuteLogService;
 import org.dromara.jpom.service.node.ssh.SshService;
+import org.dromara.jpom.socket.handler.record.AsciicastTerminalRecorder;
+import org.dromara.jpom.socket.handler.record.OscMarkerScanner;
+import org.dromara.jpom.socket.handler.record.TerminalRecorder;
+import org.dromara.jpom.socket.handler.record.TerminalRecorderFactory;
 import org.dromara.jpom.service.user.UserBindWorkspaceService;
 import org.dromara.jpom.util.SocketSessionUtil;
 import org.dromara.jpom.util.StringUtil;
 import org.springframework.http.HttpHeaders;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -68,6 +71,13 @@ public class SshHandler extends BaseTerminalHandler {
     private static SshTerminalExecuteLogService sshTerminalExecuteLogService;
     private static UserBindWorkspaceService userBindWorkspaceService;
     private static SshService sshService;
+    private static TerminalRecorderFactory terminalRecorderFactory;
+
+    /**
+     * shell integration 注入脚本（OSC 133/633）：
+     * 仅用于产出「命令原文 + 退出码」标记，不改变命令执行；非 bash/zsh 环境下 if 条件不成立，不产生副作用。
+     */
+    private static final String SHELL_INTEGRATION = "if [ -n \"${BASH_VERSION:-}\" ]; then __jpom_h=${HISTCMD:-0}; __jpom_mark(){ local e=$?; local h=${HISTCMD:-0}; if [ \"$h\" -le \"$__jpom_h\" ]; then return; fi; __jpom_h=$h; printf '\\033]633;E;%s\\007\\033]133;D;%s\\007\\033]133;A\\007' \"$(fc -ln -1 2>/dev/null)\" \"$e\"; }; PROMPT_COMMAND=\"__jpom_mark${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"; __jpom_h=$((HISTCMD+1)); elif [ -n \"${ZSH_VERSION:-}\" ]; then __jpom_mark(){ local e=$?; printf '\\033]633;E;%s\\007\\033]133;D;%s\\007\\033]133;A\\007' \"$(fc -ln -1 2>/dev/null)\" \"$e\"; }; precmd_functions+=(__jpom_mark); fi";
 
     private static void init() {
         if (sshTerminalExecuteLogService == null) {
@@ -78,6 +88,9 @@ public class SshHandler extends BaseTerminalHandler {
         }
         if (sshService == null) {
             sshService = SpringUtil.getBean(SshService.class);
+        }
+        if (terminalRecorderFactory == null) {
+            terminalRecorderFactory = SpringUtil.getBean(TerminalRecorderFactory.class);
         }
     }
 
@@ -108,7 +121,11 @@ public class SshHandler extends BaseTerminalHandler {
         } catch (Exception e) {
             // 输出超时日志 @author jzy
             log.error(I18nMessageUtil.get("i18n.ssh_console_connection_timeout.8eb3"), e);
-            sendBinary(session, I18nMessageUtil.get("i18n.ssh_console_connection_timeout.8eb3"));
+            // 原来无论什么原因都只回「SSH console connection timed out」，用户看不出是资产没分配、
+            // 认证失败还是网络不通（BUGS B-031）。这里把真实异常信息一并回显。
+            String reason = StrUtil.emptyToDefault(e.getMessage(), e.getClass().getSimpleName());
+            sendBinary(session, I18nMessageUtil.get("i18n.ssh_console_connection_timeout.8eb3")
+                + I18nMessageUtil.get("i18n.ssh_console_connection_reason.6f2a") + reason);
             this.destroy(session);
             return;
         }
@@ -159,6 +176,8 @@ public class SshHandler extends BaseTerminalHandler {
     }
 
     private void sendCommand(HandlerItem handlerItem, String data, UserModel userInfo, boolean sshCommandNotLimited) throws Exception {
+        // 录制用户输入（关闭录制时是空实现）
+        handlerItem.recordInput(data.getBytes());
         if (handlerItem.checkInput(data, userInfo, sshCommandNotLimited)) {
             handlerItem.outputStream.write(data.getBytes());
         } else {
@@ -206,6 +225,31 @@ public class SshHandler extends BaseTerminalHandler {
         private final MachineSshModel machineSshModel;
         private final StringBuilder nowLineInput = new StringBuilder();
         private final KeyEventCycle keyEventCycle = new KeyEventCycle();
+        /**
+         * 终端会话录制器（关闭录制时为空实现）
+         */
+        private TerminalRecorder recorder = TerminalRecorder.NOOP;
+        /**
+         * 录制器是否已尝试创建（首次拿到真实终端尺寸时创建）
+         */
+        private boolean recorderCreated;
+        /**
+         * OSC 133/633 标记扫描器
+         */
+        private final OscMarkerScanner oscScanner = new OscMarkerScanner();
+        /**
+         * 是否已拿到 shell integration 上报的命令（拿到后不再用按键推断做命令索引）
+         */
+        private volatile boolean oscSeen;
+        private int markerSeq;
+        /**
+         * WebSocket 关闭码（用于区分「用户正常结束」与「链路异常中断」）
+         */
+        private volatile CloseStatus closeStatus;
+
+        void setCloseStatus(CloseStatus closeStatus) {
+            this.closeStatus = closeStatus;
+        }
 
         HandlerItem(WebSocketSession session, MachineSshModel machineSshModel, SshModel sshModel) throws IOException {
             this.session = session;
@@ -234,6 +278,144 @@ public class SshHandler extends BaseTerminalHandler {
             Integer wp = Convert.toInt(jsonObject.getString("wp"), 10);
             Integer hp = Convert.toInt(jsonObject.getString("hp"), 10);
             this.channel.setPtySize(cols, rows, wp, hp);
+            // 首次拿到真实终端尺寸时创建录制器（保证录制头部的宽高与用户终端一致）
+            this.ensureRecorder(cols, rows);
+            this.safeRecord(recorder -> recorder.resize(cols, rows));
+        }
+
+        /**
+         * 创建录制器（只创建一次）
+         *
+         * @param cols 列
+         * @param rows 行
+         */
+        private void ensureRecorder(int cols, int rows) {
+            if (this.recorderCreated) {
+                return;
+            }
+            this.recorderCreated = true;
+            try {
+                Map<String, Object> attributes = session.getAttributes();
+                MachineSshModel machineSshModel = (MachineSshModel) attributes.get("machineSsh");
+                SshModel sshItem = (SshModel) attributes.get("dataItem");
+                UserModel userInfo = (UserModel) attributes.get("userInfo");
+                String ip = (String) attributes.get("ip");
+                String userAgent = (String) attributes.get(HttpHeaders.USER_AGENT);
+                Charset charset = machineSshModel == null ? Charset.forName("UTF-8") : machineSshModel.charset();
+                this.recorder = terminalRecorderFactory.create(machineSshModel, sshItem, userInfo, ip, userAgent, cols, rows, charset);
+                // shell integration 会往终端回显一行脚本，默认关闭；关闭时命令索引走按键推断（LEGACY）
+                if (this.recorder != TerminalRecorder.NOOP && machineSshModel != null
+                    && Boolean.TRUE.equals(machineSshModel.getTerminalRecordShellIntegration())) {
+                    this.installShellIntegration();
+                }
+            } catch (Exception e) {
+                log.warn(I18nMessageUtil.get("i18n.ssh_terminal_session_write_fail.9a5c"), e.getMessage());
+            }
+        }
+
+        /**
+         * 注入 shell integration（仅用于产出命令标记，失败不影响会话）
+         */
+        private void installShellIntegration() {
+            try {
+                // 必须以回车结束：否则 shell 会把后续用户输入拼到同一行，命令一直处于续行状态
+                this.outputStream.write((SHELL_INTEGRATION + StrUtil.CR).getBytes());
+                this.outputStream.flush();
+            } catch (Exception e) {
+                log.warn("install shell integration: {}", e.getMessage());
+            }
+        }
+
+        /**
+         * 录制用户输入
+         *
+         * @param data 输入字节
+         */
+        private void recordInput(byte[] data) {
+            this.safeRecord(recorder -> recorder.input(data));
+        }
+
+        /**
+         * 录制远端输出，并从输出里解析命令标记
+         *
+         * @param data 输出字节
+         */
+        private void recordOutput(byte[] data) {
+            if (this.recorder == TerminalRecorder.NOOP) {
+                return;
+            }
+            this.safeRecord(recorder -> recorder.output(data));
+            try {
+                String text = new String(data, machineSshModel.charset());
+                this.oscScanner.scan(text, this::onOscCommand);
+            } catch (Exception e) {
+                log.warn("scan osc marker: {}", e.getMessage());
+            }
+        }
+
+        /**
+         * 写一条按键推断的命令标记（不带退出码，source=LEGACY）
+         *
+         * @param command 命令行
+         */
+        private void writeLegacyMarker(String command) {
+            String text = StrUtil.trim(command);
+            if (StrUtil.isEmpty(text)) {
+                return;
+            }
+            int seq = ++this.markerSeq;
+            JSONObject marker = new JSONObject();
+            marker.put("seq", seq);
+            marker.put("cmd", text);
+            marker.put("source", "LEGACY");
+            this.safeRecord(recorder -> recorder.marker(marker.toJSONString()));
+        }
+
+        /**
+         * 命令标记回调（shell integration）
+         *
+         * @param command  命令原文
+         * @param exitCode 退出码
+         */
+        private void onOscCommand(String command, Integer exitCode) {
+            this.oscSeen = true;
+            int seq = ++this.markerSeq;
+            JSONObject marker = new JSONObject();
+            marker.put("seq", seq);
+            marker.put("exit", exitCode);
+            marker.put("cmd", command);
+            marker.put("source", "OSC133");
+            this.safeRecord(recorder -> recorder.marker(marker.toJSONString()));
+            if (StrUtil.isEmpty(command)) {
+                return;
+            }
+            try {
+                Map<String, Object> attributes = session.getAttributes();
+                UserModel userInfo = (UserModel) attributes.get("userInfo");
+                String ip = (String) attributes.get("ip");
+                String userAgent = (String) attributes.get(HttpHeaders.USER_AGENT);
+                SshModel sshItem = (SshModel) attributes.get("dataItem");
+                sshTerminalExecuteLogService.batch(userInfo, machineSshModel, sshItem, ip, userAgent, false,
+                    Collections.singletonList(command), this.recorder.sessionId(), seq, "OSC133");
+            } catch (Exception e) {
+                log.warn("record osc command: {}", e.getMessage());
+            }
+        }
+
+        /**
+         * 录制调用兜底：录制异常绝不影响终端会话
+         *
+         * @param consumer 操作
+         */
+        private void safeRecord(Consumer<TerminalRecorder> consumer) {
+            if (this.recorder == TerminalRecorder.NOOP) {
+                return;
+            }
+            try {
+                consumer.accept(this.recorder);
+            } catch (Exception e) {
+                log.warn(I18nMessageUtil.get("i18n.ssh_terminal_session_write_fail.9a5c"), e.getMessage());
+            }
         }
 
         /**
@@ -282,13 +464,20 @@ public class SshHandler extends BaseTerminalHandler {
             }
             // 执行命令行记录
             keyEventCycle.read(text -> {
+                if (this.oscSeen) {
+                    // shell integration 已提供可信命令与退出码，不再重复记录按键推断结果
+                    return;
+                }
                 // 获取基础信息
                 Map<String, Object> attributes = session.getAttributes();
                 String ip = (String) attributes.get("ip");
                 String userAgent = (String) attributes.get(HttpHeaders.USER_AGENT);
                 MachineSshModel machineSshModel = (MachineSshModel) attributes.get("machineSsh");
                 SshModel sshItem = (SshModel) attributes.get("dataItem");
-                sshTerminalExecuteLogService.batch(userInfo, machineSshModel, sshItem, ip, userAgent, refuse, Collections.singletonList(text));
+                sshTerminalExecuteLogService.batch(userInfo, machineSshModel, sshItem, ip, userAgent, refuse, Collections.singletonList(text),
+                    this.recorder.sessionId(), null, "LEGACY");
+                // 同步写一条命令标记，回放抽屉的「命令列表」依赖 cast 里的 marker
+                this.writeLegacyMarker(text);
             }, msg.getBytes(Charset.forName(machineSshModel.getCharset())));
             // 执行命令行记录
             // logCommands(session, allCommand, refuse);
@@ -304,26 +493,63 @@ public class SshHandler extends BaseTerminalHandler {
                 //如果没有数据来，线程会一直阻塞在这个地方等待数据。
                 while ((i = inputStream.read(buffer)) != NioUtil.EOF) {
                     byte[] tempBytes = Arrays.copyOfRange(buffer, 0, i);
-                    keyEventCycle.receive(tempBytes);
+                    try {
+                        keyEventCycle.receive(tempBytes);
+                    } catch (Exception e) {
+                        log.warn("keyEventCycle.receive", e);
+                    }
+                    // 录制远端输出（含 OSC 命令标记解析），关闭录制时为空操作
+                    this.recordOutput(tempBytes);
                     sendBinary(session, new String(tempBytes, machineSshModel.charset()));
                 }
+                // 远端 EOF：SSH 通道被关闭（kill sshd / 远端退出），按异常中断收尾
+                if (this.recorder instanceof AsciicastTerminalRecorder) {
+                    ((AsciicastTerminalRecorder) this.recorder).markAbnormal();
+                }
+                SshHandler.this.destroy(this.session);
             } catch (Exception e) {
+                if (this.recorder instanceof AsciicastTerminalRecorder) {
+                    ((AsciicastTerminalRecorder) this.recorder).markAbnormal();
+                }
                 if (!this.openSession.isConnected()) {
                     log.error(I18nMessageUtil.get("i18n.ssh_error_string.6bdb"), e.getMessage());
                     return;
                 }
                 log.error(I18nMessageUtil.get("i18n.read_error.7fa5"), e);
+                if (this.recorder instanceof AsciicastTerminalRecorder) {
+                    ((AsciicastTerminalRecorder) this.recorder).markAbnormal();
+                }
                 SshHandler.this.destroy(this.session);
             }
         }
 
         @Override
         public void close() throws Exception {
+            // 先落录制文件与会话行，再关通道
+            // 只有「浏览器正常关闭终端（1000/1001）且 SSH 会话仍然连通」才算正常结束，其余一律标记异常中断
+            // 1000 = 用户主动关闭终端；1001（GOING_AWAY，服务端重启/页面跳转）与 1006 一律按异常中断
+            boolean cleanClose = this.closeStatus != null && this.closeStatus.getCode() == 1000;
+            boolean sessionBroken = this.openSession == null || !this.openSession.isConnected();
+            if (!cleanClose || sessionBroken) {
+                if (this.recorder instanceof AsciicastTerminalRecorder) {
+                    ((AsciicastTerminalRecorder) this.recorder).markAbnormal();
+                }
+            }
+            IoUtil.close(this.recorder);
             IoUtil.close(this.inputStream);
             IoUtil.close(this.outputStream);
             JschUtil.close(this.channel);
             JschUtil.close(this.openSession);
         }
+    }
+
+    @Override
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+        HandlerItem handlerItem = HANDLER_ITEM_CONCURRENT_HASH_MAP.get(session.getId());
+        if (handlerItem != null) {
+            handlerItem.setCloseStatus(status);
+        }
+        super.afterConnectionClosed(session, status);
     }
 
     @Override
@@ -333,232 +559,5 @@ public class SshHandler extends BaseTerminalHandler {
         IoUtil.close(session);
         HANDLER_ITEM_CONCURRENT_HASH_MAP.remove(session.getId());
         SocketSessionUtil.close(session);
-    }
-
-    /**
-     * 控制台案件事件处理
-     */
-    public static class KeyEventCycle {
-
-        // 输入缓存
-        private StringBuffer buffer = new StringBuffer();
-        // 输入后是否接收返回字符串
-        private boolean inputReceive = false;
-        // TAB 输入暂停（处理Y/N确认）
-        private boolean tabInputPause = false;
-        // 光标位置
-        private int inputSelection = 0;
-        // 搜索状态，0未开始，1开始搜索，2搜索结束
-        private int searchState = 0;
-        @Setter
-        private Charset charset;
-        private KeyControl keyControl = KeyControl.KEY_END;
-        private Consumer<String> consumer;
-
-        /**
-         * 从控制台读取输入按键进行处理
-         *
-         * @param consumer 完整命令后输入回调
-         * @param bytes    输入按键
-         */
-        public void read(Consumer<String> consumer, byte... bytes) {
-            this.consumer = consumer;
-            String str = new String(bytes, charset);
-            if (keyControl == KeyControl.KEY_TAB && tabInputPause) {
-                if (str.equalsIgnoreCase("y") || str.equalsIgnoreCase("n")) {
-                    tabInputPause = false;
-                    return;
-                }
-            }
-            keyControl = KeyControl.getKeyControl(bytes);
-            if ((keyControl == KeyControl.KEY_INPUT || keyControl == KeyControl.KEY_FUNCTION) && !tabInputPause) {
-                buffer.insert(inputSelection, str);
-                inputSelection += str.length();
-            } else if (keyControl == KeyControl.KEY_ENTER) {
-                // 回车，结束当前输入周期
-                if (buffer.length() > 0 && searchState != 1) {
-                    consumer.accept(buffer.toString());
-                } else if (searchState == 1) {
-                    // Control + R结束
-                    searchState = 2;
-                }
-                // 重置周期
-                buffer = new StringBuffer();
-                inputReceive = false;
-                inputSelection = 0;
-            } else if (keyControl == KeyControl.KEY_BACK) {
-                buffer.delete(Math.max(inputSelection - 1, 0), inputSelection);
-                inputSelection = Math.max(inputSelection - 1, 0);
-            } else if (keyControl == KeyControl.KEY_DELETE) {
-                buffer.delete(inputSelection, Math.min(inputSelection + 1, buffer.length()));
-            } else if (keyControl == KeyControl.KEY_LEFT) {
-                inputSelection = Math.max(inputSelection - 1, 0);
-            } else if (keyControl == KeyControl.KEY_RIGHT) {
-                inputSelection = Math.min(inputSelection + 1, buffer.length());
-            } else if (keyControl == KeyControl.KEY_HOME) {
-                inputSelection = 0;
-            } else if (keyControl == KeyControl.KEY_END) {
-                inputSelection = buffer.length();
-            } else if (keyControl == KeyControl.KEY_TAB) {
-                inputReceive = true;
-            } else if (keyControl == KeyControl.KEY_UP || keyControl == KeyControl.KEY_DOWN) {
-                // 清空命令缓冲
-                inputSelection = 0;
-                inputReceive = true;
-            } else if (keyControl == KeyControl.KEY_ETX) {
-                buffer = new StringBuffer();
-                inputSelection = 0;
-            } else if (keyControl == KeyControl.KEY_SEARCH) {
-                buffer = new StringBuffer();
-                searchState = 1;
-            }
-        }
-
-        /**
-         * 从SSH服务端接收字节
-         *
-         * @param bytes 字节
-         */
-        public void receive(byte... bytes) {
-            if (searchState == 2) {
-                // 处理搜索命令结束后，接收到ssh服务器返回的完整命令
-                int index = indexOf(bytes, new byte[]{27, 91, 75});
-                if (index > -1) {
-                    bytes = Arrays.copyOf(bytes, index);
-                }
-                String str = new String(bytes, charset).split("# ")[1];
-                consumer.accept(str.trim());
-                searchState = 0;
-                return;
-            }
-            if (inputReceive) {
-                String str = new String(bytes, charset);
-                if (keyControl == KeyControl.KEY_UP || keyControl == KeyControl.KEY_DOWN) {
-                    // 上下键只有第一条是正常的，后面的都是根据第一条进行退格删除再补充的。
-                    // 8,8,8,99,100,32,47,112,114,50,111,99,47,
-                    try {
-                        try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream()) {
-                            for (byte aByte : bytes) {
-                                if (aByte == 8) {
-                                    // 首位是退格键，就执行删除末尾值
-                                    buffer.deleteCharAt(Math.max(buffer.length() - 1, 0));
-                                } else if (aByte == 27) {
-                                    // 遇到【逃离/取消】就跳出循环
-                                    break;
-                                } else if (aByte != 0) {
-                                    outputStream.write(aByte);
-                                }
-                            }
-                            buffer.append(new String(outputStream.toByteArray(), charset));
-                        }
-                        inputSelection = buffer.length();
-                    } catch (Exception e) {
-                        log.error("", e);
-                    }
-                    return;
-                } else {
-                    if (keyControl == KeyControl.KEY_TAB) {
-                        if (bytes[0] == 7) {
-                            // 接收到终端响铃，就删除响铃
-                            bytes = Arrays.copyOfRange(bytes, 1, bytes.length);
-                        }
-                        if (Arrays.equals(new byte[]{13, 10}, bytes)) {
-                            inputReceive = false;
-                            return;
-                        }
-                        // tab下文件很多
-                        if (str.contains("y or n")) {
-                            tabInputPause = true;
-                            inputReceive = false;
-                            return;
-                        }
-                        // cat 'hello word.txt'
-                        // cat hello\ word.txt
-                        if (str.split(" ").length > 1 && (!str.contains("'") && !str.contains("\\"))) {
-                            inputReceive = false;
-                            return;
-                        }
-                    }
-                    // 非上下键输入输入中，如果接受到数据就执行插入数据，根据当前光标位置执行插入
-                    // 存在退格，就从光标位置开始删除
-                    int backCount = 0;
-                    for (byte aByte : bytes) {
-                        if (aByte == 8) {
-                            buffer.deleteCharAt(inputSelection - 1);
-                            backCount++;
-                        }
-                    }
-                    str = new String(Arrays.copyOfRange(bytes, 0, bytes.length - backCount), charset);
-                    buffer.insert(inputSelection, str);
-                    inputSelection += str.length();
-                }
-            }
-            inputReceive = false;
-        }
-
-        /**
-         * 查找指定字节数组在原始字节数组中的位置
-         *
-         * @param originalArray 原始字节数组
-         * @param byteArrayToFind 要查找的字节数组
-         * @return 找到的位置索引，如果找不到返回 -1
-         */
-        private static int indexOf(byte[] originalArray, byte[] byteArrayToFind) {
-            // 遍历原始字节数组，查找匹配的起始位置
-            for (int i = 0; i <= originalArray.length - byteArrayToFind.length; i++) {
-                boolean match = true;
-                for (int j = 0; j < byteArrayToFind.length; j++) {
-                    if (originalArray[i + j] != byteArrayToFind[j]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-    }
-
-    /**
-     * 功能键枚举
-     */
-    public enum KeyControl {
-        KEY_TAB((byte) 9), // TAB
-        KEY_ETX((byte) 3), // Control + C
-        KEY_ENTER((byte) 13), // Enter
-        KEY_SEARCH((byte) 18), // Control + R
-        KEY_BACK((byte) 127), // 退格键
-        KEY_DELETE(new byte[]{27, 91, 51, 126}), // DELETE键
-        KEY_LEFT(new byte[]{27, 91, 68}), // 左
-        KEY_RIGHT(new byte[]{27, 91, 67}), // 右
-        KEY_UP(new byte[]{27, 91, 65}), // 上
-        KEY_DOWN(new byte[]{27, 91, 66}), // 下
-        KEY_HOME(new byte[]{27, 91, 72}),
-        KEY_END(new byte[]{27, 91, 70}),
-        KEY_FUNCTION(new byte[]{27, 91}), //其他功能键
-        KEY_INPUT(new byte[]{-1}); // 正常输入
-
-        private final byte[] control;
-
-        KeyControl(byte... control) {
-            this.control = control;
-        }
-
-        public static KeyControl getKeyControl(byte[] bytes) {
-            for (KeyControl value : KeyControl.values()) {
-                if (Arrays.equals(value.control, bytes)) {
-                    return value;
-                }
-            }
-            // 其他功能键
-            if (Arrays.equals(KEY_FUNCTION.control, Arrays.copyOf(bytes, 2))) {
-                return KEY_FUNCTION;
-            }
-            // 正常输入
-            return KEY_INPUT;
-        }
     }
 }

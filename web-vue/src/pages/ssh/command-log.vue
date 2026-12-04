@@ -1,6 +1,22 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <div>
-    <a-table
+    <CustomTable
+      is-show-tools
+      default-auto-refresh
+      :auto-refresh-time="30"
+      :active-page="activePage"
+      table-name="ssh-command-log-list"
       size="middle"
       :data-source="commandList"
       :columns="columns"
@@ -9,7 +25,10 @@
       :scroll="{
         x: 'max-content'
       }"
+      row-key="id"
+      :row-selection="rowSelection"
       @change="changePage"
+      @refresh="getCommandLogData"
     >
       <template #title>
         <a-space wrap class="search-box">
@@ -68,9 +87,17 @@
               $t('i18n_e5f71fc31e')
             }}</a-button>
           </a-tooltip>
+          <a-button
+            type="primary"
+            danger
+            :disabled="!tableSelections || tableSelections.length <= 0"
+            @click="handleBatchDelete"
+          >
+            {{ $t('i18n_7fb62b3011') }}
+          </a-button>
         </a-space>
       </template>
-      <template #bodyCell="{ column, text, record }">
+      <template #tableBodyCell="{ column, text, record }">
         <template v-if="column.dataIndex === 'sshName'">
           <a-tooltip placement="topLeft" :title="text">
             <span>{{ text }}</span>
@@ -106,7 +133,7 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+    </CustomTable>
     <!-- 构建日志 -->
     <CustomModal
       v-if="logVisible"
@@ -202,9 +229,10 @@ export default {
           dataIndex: 'operation',
           align: 'center',
           fixed: 'right',
-          width: '200px'
+          width: '1%'
         }
-      ]
+      ],
+      tableSelections: []
     }
   },
   computed: {
@@ -214,6 +242,18 @@ export default {
     },
     style() {
       return this.getFullscreenViewLogStyle()
+    },
+    activePage() {
+      return this.$attrs.routerUrl === this.$route.path
+    },
+    rowSelection() {
+      return {
+        onChange: (selectedRowKeys) => {
+          this.tableSelections = selectedRowKeys
+        },
+        selectedRowKeys: this.tableSelections,
+        type: 'checkbox'
+      }
     }
   },
   created() {},
@@ -257,6 +297,34 @@ export default {
               $notification.success({
                 message: res.msg
               })
+              this.getCommandLogData()
+            }
+          })
+        }
+      })
+    },
+    // 批量删除
+    handleBatchDelete() {
+      if (!this.tableSelections || this.tableSelections.length <= 0) {
+        $notification.warning({
+          message: this.$t('i18n_5d817c403e')
+        })
+        return
+      }
+      $confirm({
+        title: this.$t('i18n_c4535759ee'),
+        zIndex: 1009,
+        content: '真的要删除这些执行记录吗？',
+        okText: this.$t('i18n_e83a256e4f'),
+        cancelText: this.$t('i18n_625fb26b4b'),
+        onOk: () => {
+          // 删除
+          return deleteCommandLog(this.tableSelections.join(',')).then((res) => {
+            if (res.code === 200) {
+              $notification.success({
+                message: res.msg
+              })
+              this.tableSelections = []
               this.getCommandLogData()
             }
           })

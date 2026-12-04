@@ -20,6 +20,8 @@ import org.dromara.jpom.common.ServerConst;
 import org.dromara.jpom.common.ServerOpenApi;
 import org.dromara.jpom.common.UrlRedirectUtil;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
+import org.dromara.jpom.service.user.TriggerUrlAssembler;
+import org.dromara.jpom.service.user.TriggerUrls;
 import org.dromara.jpom.common.validator.ValidatorItem;
 import org.dromara.jpom.common.validator.ValidatorRule;
 import org.dromara.jpom.model.PageResultDto;
@@ -35,7 +37,6 @@ import org.dromara.jpom.script.CommandParam;
 import org.dromara.jpom.service.node.ssh.CommandExecLogService;
 import org.dromara.jpom.service.node.ssh.SshCommandService;
 import org.dromara.jpom.service.node.ssh.SshService;
-import org.dromara.jpom.service.user.TriggerTokenLogServer;
 import org.dromara.jpom.util.CommandUtil;
 import org.springframework.http.MediaType;
 import org.springframework.util.Assert;
@@ -61,16 +62,16 @@ public class CommandInfoController extends BaseServerController {
 
     private final SshCommandService sshCommandService;
     private final CommandExecLogService commandExecLogService;
-    private final TriggerTokenLogServer triggerTokenLogServer;
+    private final TriggerUrlAssembler triggerUrlAssembler;
     private final SshService sshService;
 
     public CommandInfoController(SshCommandService sshCommandService,
                                  CommandExecLogService commandExecLogService,
-                                 TriggerTokenLogServer triggerTokenLogServer,
+                                 TriggerUrlAssembler triggerUrlAssembler,
                                  SshService sshService) {
         this.sshCommandService = sshCommandService;
         this.commandExecLogService = commandExecLogService;
-        this.triggerTokenLogServer = triggerTokenLogServer;
+        this.triggerUrlAssembler = triggerUrlAssembler;
         this.sshService = sshService;
     }
 
@@ -177,10 +178,11 @@ public class CommandInfoController extends BaseServerController {
     @Feature(method = MethodFeature.EXECUTE)
     public IJsonMessage<String> batch(String id,
                                       String params,
-                                      @ValidatorItem(value = ValidatorRule.NOT_BLANK, msg = "i18n.running_node_cannot_be_empty.ffc6") String nodes) throws IOException {
+                                      @ValidatorItem(value = ValidatorRule.NOT_BLANK, msg = "i18n.running_node_cannot_be_empty.ffc6") String nodes,
+                                      HttpServletRequest request) throws IOException {
         Assert.hasText(id, I18nMessageUtil.get("i18n.execution_command_required.1cf3"));
         Assert.hasText(nodes, I18nMessageUtil.get("i18n.execution_node_required.d747"));
-        String batchId = sshCommandService.executeBatch(id, params, nodes);
+        String batchId = sshCommandService.executeBatch(id, params, nodes, request);
         return JsonMessage.success(I18nMessageUtil.get("i18n.operation_succeeded.3313"), batchId);
     }
 
@@ -211,36 +213,14 @@ public class CommandInfoController extends BaseServerController {
     @RequestMapping(value = "trigger-url", method = RequestMethod.POST, produces = MediaType.APPLICATION_JSON_VALUE)
     @Feature(method = MethodFeature.EDIT)
     public IJsonMessage<Map<String, String>> getTriggerUrl(String id, String rest, HttpServletRequest request) {
-        CommandModel item = sshCommandService.getByKey(id, request);
-        UserModel user = getUser();
-        CommandModel updateInfo;
-        if (StrUtil.isEmpty(item.getTriggerToken()) || StrUtil.isNotEmpty(rest)) {
-            updateInfo = new CommandModel();
-            updateInfo.setId(id);
-            updateInfo.setTriggerToken(triggerTokenLogServer.restToken(item.getTriggerToken(), sshCommandService.typeName(),
-                item.getId(), user.getId()));
-            sshCommandService.updateById(updateInfo);
-        } else {
-            updateInfo = item;
-        }
-        Map<String, String> map = this.getBuildToken(updateInfo, request);
-        String string = I18nMessageUtil.get("i18n.reset_success.faa3");
-        return JsonMessage.success(StrUtil.isEmpty(rest) ? "ok" : string, map);
+        CommandModel item = triggerUrlAssembler.require(() -> sshCommandService.getByKey(id, request),
+            I18nMessageUtil.get("i18n.no_data_found.4ffb"));
+        Map<String, String> map = triggerUrlAssembler.issue(sshCommandService, item.getId(), item.getTriggerToken(), rest, getUser().getId(),
+            TriggerUrls.builder()
+                .add("triggerUrl", ServerOpenApi.SSH_COMMAND_TRIGGER_URL)
+                .add("batchTriggerUrl", ServerOpenApi.SSH_COMMAND_TRIGGER_BATCH)
+                .build(), request);
+        return JsonMessage.success(TriggerUrlAssembler.successMessage(rest), map);
     }
 
-    private Map<String, String> getBuildToken(CommandModel item, HttpServletRequest request) {
-        String contextPath = UrlRedirectUtil.getHeaderProxyPath(request, ServerConst.PROXY_PATH);
-        String url = ServerOpenApi.SSH_COMMAND_TRIGGER_URL.
-            replace("{id}", item.getId()).
-            replace("{token}", item.getTriggerToken());
-        String triggerBuildUrl = String.format("/%s/%s", contextPath, url);
-        Map<String, String> map = new HashMap<>(10);
-        map.put("triggerUrl", FileUtil.normalize(triggerBuildUrl));
-        String batchTriggerBuildUrl = String.format("/%s/%s", contextPath, ServerOpenApi.SSH_COMMAND_TRIGGER_BATCH);
-        map.put("batchTriggerUrl", FileUtil.normalize(batchTriggerBuildUrl));
-
-        map.put("id", item.getId());
-        map.put("token", item.getTriggerToken());
-        return map;
-    }
 }

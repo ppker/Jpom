@@ -16,6 +16,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.extra.servlet.ServletUtil;
 import cn.keepbx.jpom.model.JsonMessage;
 import lombok.extern.slf4j.Slf4j;
+import org.dromara.jpom.common.ClientIpUtil;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
 import org.dromara.jpom.model.data.SystemIpConfigModel;
 import org.dromara.jpom.service.system.SystemParametersServer;
@@ -43,34 +44,151 @@ public class IpInterceptor implements HandlerMethodInterceptor {
     private SystemParametersServer systemParametersServer;
 
 
-    @Override
-    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, HandlerMethod handlerMethod) throws Exception {
-        String clientIp = ServletUtil.getClientIP(request);
-        if (StrUtil.equals(NetUtil.LOCAL_IP, clientIp) || !Validator.isIpv4(clientIp)) {
-            // 本地 或者 非 ipv4 直接放开
-            return true;
+    /**
+     * 当前请求 IP 是否允许访问（不写响应，供 WebSocket 握手等非 MVC 场景复用）
+     *
+     * @param request 请求
+     * @return true 允许
+     */
+    public boolean checkAccess(HttpServletRequest request) {
+        return this.checkAccessResult(request) == AccessResult.ALLOW;
+    }
+
+    /**
+     * 当前请求的访问判定结果。
+     * <p>
+     * 与 {@link #checkAccess(HttpServletRequest)} 的区别：把「读不到 IP 配置（服务端故障）」与
+     * 「IP 不在白名单（配置生效）」区分开。两者都拒绝访问，但响应必须不同——以前一律回
+     * {@code 999 Prohibition of access}，前端会跳到 /prohibit-access，把「数据库/系统参数读取异常」
+     * 伪装成「IP 被限制」，用户按 IP 白名单排查永远查不出问题（2026-11-21 重启计划群反馈：
+     * 构建卡住后重新构建全是 999）。
+     *
+     * @param request 请求
+     * @return 判定结果
+     */
+    public AccessResult checkAccessResult(HttpServletRequest request) {
+        String clientIp = ClientIpUtil.resolve(request);
+        if (this.isLoopback(clientIp)) {
+            // 本地回环请求始终放行（保留原有行为）
+            return AccessResult.ALLOW;
         }
-        SystemIpConfigModel config = systemParametersServer.getConfig(SystemIpConfigModel.ID, SystemIpConfigModel.class);
+        SystemIpConfigModel config;
+        try {
+            config = systemParametersServer.getConfig(SystemIpConfigModel.ID, SystemIpConfigModel.class);
+        } catch (Exception e) {
+            // 配置读取异常：无法确认访问限制，按 fail-closed 拒绝，但必须回「配置读取失败」而不是 IP 拒绝
+            log.error(I18nMessageUtil.get("i18n.ip_authorization_interception_exception.8130"), e);
+            return AccessResult.CONFIG_ERROR;
+        }
         if (config == null) {
-            return true;
+            return AccessResult.ALLOW;
         }
         // 判断不允许访问
         String prohibited = config.getProhibited();
+        String allowed = config.getAllowed();
         try {
-            if (StrUtil.isNotEmpty(prohibited) && this.checkIp(prohibited, clientIp, false)) {
-                ServletUtil.write(response, JsonMessage.getString(IP_ACCESS_CODE, "Prohibition of access"), MediaType.APPLICATION_JSON_VALUE);
-                return false;
+            if (!this.isIpv4(clientIp)) {
+                // 黑白名单配置目前只支持 IPv4：非 IPv4（IPv6/非法转发头）无法匹配。
+                // 为避免“伪造 IPv6/非法 X-Forwarded-For 即整体绕过白名单”，存在白名单限制时直接拒绝；
+                // 仅配置黑名单（allowed 为空）时保持原放行语义，避免锁死 IPv6 部署。
+                if (StrUtil.isEmpty(allowed) || this.isAllowAll(allowed)) {
+                    return AccessResult.ALLOW;
+                }
+                log.warn("ip access denied, non-ipv4 client ip: {}", clientIp);
+                return AccessResult.DENY;
             }
-            String allowed = config.getAllowed();
+            if (StrUtil.isNotEmpty(prohibited) && this.checkIp(prohibited, clientIp, false)) {
+                return AccessResult.DENY;
+            }
             if (StrUtil.isEmpty(allowed) || this.checkIp(allowed, clientIp, true)) {
-                return true;
+                return AccessResult.ALLOW;
             }
         } catch (Exception e) {
-            log.warn(I18nMessageUtil.get("i18n.ip_authorization_interception_exception.8130"), e);
+            // 配置解析异常：无法确认访问限制，按 fail-closed 拒绝，但同样回「配置读取失败」而不是 IP 拒绝
+            log.error(I18nMessageUtil.get("i18n.ip_authorization_interception_exception.8130"), e);
+            return AccessResult.CONFIG_ERROR;
+        }
+        return AccessResult.DENY;
+    }
+
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, HandlerMethod handlerMethod) throws Exception {
+        AccessResult accessResult = this.checkAccessResult(request);
+        if (accessResult == AccessResult.ALLOW) {
             return true;
         }
-        ServletUtil.write(response, JsonMessage.getString(IP_ACCESS_CODE, "Prohibition of access"), MediaType.APPLICATION_JSON_VALUE);
+        if (accessResult == AccessResult.CONFIG_ERROR) {
+            // 服务端故障（读不到 IP 配置）不能伪装成 IP 拒绝，否则用户会一直去查白名单
+            this.writeConfigError(response);
+        } else {
+            this.writeProhibition(response);
+        }
         return false;
+    }
+
+    /**
+     * IP 访问判定结果
+     */
+    public enum AccessResult {
+        /**
+         * 允许访问
+         */
+        ALLOW,
+        /**
+         * IP 黑名单命中 / 不在白名单：属于 IP 限制生效
+         */
+        DENY,
+        /**
+         * 服务端读不到或解析不了 IP 授权配置：属于服务端故障，不是 IP 限制
+         */
+        CONFIG_ERROR
+    }
+
+    private boolean isIpv4(String ip) {
+        return StrUtil.isNotBlank(ip) && Validator.isIpv4(ip);
+    }
+
+    /**
+     * 是否本地回环地址（兼容 IPv6 的等价写法）
+     *
+     * @param ip ip
+     * @return true 本地回环
+     */
+    private boolean isLoopback(String ip) {
+        if (StrUtil.isBlank(ip)) {
+            return false;
+        }
+        return StrUtil.equals("127.0.0.1", ip)
+            || StrUtil.equals("::1", ip)
+            || StrUtil.equals("0:0:0:0:0:0:0:1", ip);
+    }
+
+    /**
+     * 白名单是否配置了“全部放行”（0.0.0.0）
+     *
+     * @param allowed 白名单配置
+     * @return true 全部放行
+     */
+    private boolean isAllowAll(String allowed) {
+        String[] split = StrUtil.splitToArray(allowed, StrUtil.LF);
+        for (String itemIp : split) {
+            itemIp = itemIp.trim();
+            if (itemIp.startsWith("#")) {
+                continue;
+            }
+            if (StrUtil.equals(itemIp, "0.0.0.0")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void writeProhibition(HttpServletResponse response) {
+        ServletUtil.write(response, JsonMessage.getString(IP_ACCESS_CODE, "Prohibition of access"), MediaType.APPLICATION_JSON_VALUE);
+    }
+
+    private void writeConfigError(HttpServletResponse response) {
+        ServletUtil.write(response, JsonMessage.getString(500, I18nMessageUtil.get("i18n.ip_access_config_read_failed.4b1c")), MediaType.APPLICATION_JSON_VALUE);
     }
 
 

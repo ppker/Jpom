@@ -12,6 +12,7 @@ package org.dromara.jpom.service.user;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.comparator.CompareUtil;
 import cn.hutool.core.date.SystemClock;
+import cn.hutool.core.lang.Validator;
 import cn.hutool.core.util.ObjectUtil;
 import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
@@ -40,6 +41,11 @@ import java.util.stream.Collectors;
  */
 @Service
 public class UserService extends BaseDbService<UserModel> {
+    /**
+     * 用户密码摘要长度，密码使用 sha1 存储（40 位十六进制字符串）
+     */
+    private static final int PASSWORD_DIGEST_LENGTH = 40;
+
     private final SystemParametersServer systemParametersServer;
     private final UserBindWorkspaceService userBindWorkspaceService;
 
@@ -95,9 +101,25 @@ public class UserService extends BaseDbService<UserModel> {
      * @return userModel 用户对象
      */
     public UserModel checkUser(String userMd5) {
+        // 必须先校验摘要格式：queryByBean 底层使用 Hutool 条件查询，
+        // Hutool 会把 "is not null" 之类的字符串解析为 SQL 条件表达式（而不是普通值），
+        // 不校验时可通过 JPOM-USER-TOKEN 等入口匹配到任意用户（issue #121）
+        if (!UserService.isPasswordDigest(userMd5)) {
+            return null;
+        }
         UserModel userModel = new UserModel();
         userModel.setPassword(userMd5);
         return super.queryByBean(userModel);
+    }
+
+    /**
+     * 判断是否为合法的密码摘要（sha1 十六进制字符串）
+     *
+     * @param value 待校验的值
+     * @return true 是密码摘要
+     */
+    static boolean isPasswordDigest(String value) {
+        return StrUtil.length(value) == PASSWORD_DIGEST_LENGTH && Validator.isHex(value);
     }
 
     /**
@@ -111,8 +133,10 @@ public class UserService extends BaseDbService<UserModel> {
         Integer status = userModel.getStatus();
         Assert.state(status == null || status == 1, ServerConst.ACCOUNT_LOCKED_TIP);
         String id = userModel.getId();
-        String sql = "select password from " + this.tableName + " where id=?";
-        List<Entity> query = super.query(sql, id);
+        Entity condition = Entity.create(this.tableName)
+            .set("id", id)
+            .setFieldNames("password");
+        List<Entity> query = super.queryList(condition);
         Entity first = CollUtil.getFirst(query);
         Assert.notEmpty(first, I18nMessageUtil.get("i18n.no_user_info.0355"));
         String password = (String) first.get("password");
@@ -128,7 +152,7 @@ public class UserService extends BaseDbService<UserModel> {
     public long systemUserCount() {
         UserModel userModel = new UserModel();
         userModel.setSystemUser(1);
-        return super.count(super.dataBeanToEntity(userModel));
+        return super.count(super.dataBeanToQueryEntity(userModel));
     }
 
     /**
@@ -172,9 +196,16 @@ public class UserService extends BaseDbService<UserModel> {
      * @return 新密码
      */
     public String restSuperUserPwd() {
+        // 与系统其余逻辑统一使用 systemUser=1 识别超级管理员，避免历史迁移数据 parent 字段异常时静默失败；
+        // 保留 parent=sys 的回退以兼容旧数据。
         UserModel userModel = new UserModel();
-        userModel.setParent(UserModel.SYSTEM_ADMIN);
+        userModel.setSystemUser(1);
         UserModel queryByBean = super.queryByBean(userModel);
+        if (queryByBean == null) {
+            UserModel legacyModel = new UserModel();
+            legacyModel.setParent(UserModel.SYSTEM_ADMIN);
+            queryByBean = super.queryByBean(legacyModel);
+        }
         if (queryByBean == null) {
             return null;
         }
@@ -193,7 +224,7 @@ public class UserService extends BaseDbService<UserModel> {
         where.setParent(UserModel.SYSTEM_ADMIN);
         UserModel update = new UserModel();
         update.setTwoFactorAuthKey(StrUtil.EMPTY);
-        int count = super.update(super.dataBeanToEntity(update), super.dataBeanToEntity(where));
+        int count = super.update(super.dataBeanToEntity(update), super.dataBeanToQueryEntity(where));
         return StrUtil.format(I18nMessageUtil.get("i18n.super_admin_mfa_verification_disabled.b97d"), count);
     }
 

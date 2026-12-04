@@ -17,6 +17,7 @@ import cn.hutool.extra.servlet.ServletUtil;
 import org.dromara.jpom.common.BaseServerController;
 import org.dromara.jpom.common.ServerConst;
 import org.dromara.jpom.common.i18n.I18nMessageUtil;
+import org.dromara.jpom.dialect.DialectUtil;
 import org.dromara.jpom.model.BaseWorkspaceModel;
 import org.dromara.jpom.model.PageResultDto;
 import org.dromara.jpom.model.user.UserModel;
@@ -37,8 +38,24 @@ public abstract class BaseGlobalOrWorkspaceService<T extends BaseWorkspaceModel>
 
     @Override
     public T getByKey(String keyValue, HttpServletRequest request) {
+        return this.getByKey(keyValue, request, true);
+    }
+
+    /**
+     * 按「当前工作空间 + GLOBAL」查询数据
+     * <p>fill=false 时不会走 {@code fillSelectResult}，会保留密码、私钥等敏感字段，
+     * 仅供内部需要原始凭证的场景使用（例如构建「获取分支」要把仓库凭证交给 git 插件）；
+     * 返回给前端的接口必须保持 fill=true，避免敏感字段泄露。</p>
+     *
+     * @param keyValue 主键
+     * @param request  请求信息
+     * @param fill     是否填充（脱敏）查询结果
+     * @return data
+     */
+    @Override
+    public T getByKey(String keyValue, HttpServletRequest request, boolean fill) {
         String workspace = this.getCheckUserWorkspace(request);
-        return super.getByKey(keyValue, true, entity -> entity.set("workspaceId", CollUtil.newArrayList(workspace, ServerConst.WORKSPACE_GLOBAL)));
+        return super.getByKey(keyValue, fill, entity -> entity.set("workspaceId", CollUtil.newArrayList(workspace, ServerConst.WORKSPACE_GLOBAL)));
     }
 
     /**
@@ -52,7 +69,9 @@ public abstract class BaseGlobalOrWorkspaceService<T extends BaseWorkspaceModel>
         // 验证工作空间权限
         Map<String, String> paramMap = ServletUtil.getParamMap(request);
         String workspaceId = this.getCheckUserWorkspace(request);
-        paramMap.put("workspaceId:in", workspaceId + StrUtil.COMMA + ServerConst.WORKSPACE_GLOBAL);
+        // 强制条件优先：先剔除客户端传入的同字段参数（workspaceId / workspaceId:in / %workspaceId% 等），
+        // 再注入「当前空间 + GLOBAL」，避免客户端合成参数覆盖服务端硬性隔离条件（审计 P1-1）
+        putForcedFilter(paramMap, "workspaceId:in", workspaceId + StrUtil.COMMA + ServerConst.WORKSPACE_GLOBAL);
         return super.listPage(paramMap);
     }
 
@@ -61,6 +80,36 @@ public abstract class BaseGlobalOrWorkspaceService<T extends BaseWorkspaceModel>
 //        paramMap.put("workspaceId:in", workspaceId + StrUtil.COMMA + ServerConst.WORKSPACE_GLOBAL);
 //        return super.listPage(paramMap, false);
 //    }
+
+    /**
+     * 分组下拉
+     * <p>必须与 {@link #listPage(HttpServletRequest)} 同口径：列表里能看到的行（当前空间 + GLOBAL），
+     * 其分组就必须出现在下拉里。只按 {@code workspaceId = 当前空间} 过滤，会让全局数据上的分组
+     * 变成「列表里看得见、下拉里选不到」（仓库、节点项目的全局分组曾因此丢失）。</p>
+     *
+     * @param request 请求对象
+     * @return 分组列表
+     */
+    @Override
+    public List<String> listGroup(HttpServletRequest request) {
+        String workspaceId = this.getCheckUserWorkspace(request);
+        String group = DialectUtil.wrapField("group");
+        String sql = buildListGroupSql(this.getTableName(), group);
+        return super.listGroupByName(sql, group, workspaceId, ServerConst.WORKSPACE_GLOBAL);
+    }
+
+    /**
+     * 构造「当前空间 + GLOBAL」的分组查询 SQL
+     * <p>独立成静态方法是为了让单元测试直接断言产物：条件必须是 {@code in (?,?)} 且带两个占位符，
+     * 改回 {@code workspaceId=?} 会让全局数据的分组再次从下拉里消失。</p>
+     *
+     * @param tableName  表名
+     * @param groupField 已经过方言包裹的分组字段
+     * @return SQL
+     */
+    static String buildListGroupSql(String tableName, String groupField) {
+        return String.format("select %s from %s where workspaceId in (?,?) group by %s", groupField, tableName, groupField);
+    }
 
     @Override
     public List<T> listByWorkspace(HttpServletRequest request) {

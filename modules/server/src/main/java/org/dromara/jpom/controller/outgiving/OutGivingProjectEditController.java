@@ -35,6 +35,8 @@ import org.dromara.jpom.model.data.AgentWhitelist;
 import org.dromara.jpom.model.data.NodeModel;
 import org.dromara.jpom.model.data.ServerWhitelist;
 import org.dromara.jpom.model.enums.BuildReleaseMethod;
+import org.dromara.jpom.pipeline.ref.PipelineReferenceFinder;
+import org.dromara.jpom.pipeline.ref.PipelineReferenceKind;
 import org.dromara.jpom.model.outgiving.OutGivingModel;
 import org.dromara.jpom.model.outgiving.OutGivingNodeProject;
 import org.dromara.jpom.permission.ClassFeature;
@@ -72,17 +74,20 @@ public class OutGivingProjectEditController extends BaseServerController {
     private final ProjectInfoCacheService projectInfoCacheService;
     private final BuildInfoService buildService;
     private final DbOutGivingLogService dbOutGivingLogService;
+    private final PipelineReferenceFinder pipelineReferenceFinder;
 
     public OutGivingProjectEditController(OutGivingWhitelistService outGivingWhitelistService,
                                           OutGivingServer outGivingServer,
                                           ProjectInfoCacheService projectInfoCacheService,
                                           BuildInfoService buildService,
-                                          DbOutGivingLogService dbOutGivingLogService) {
+                                          DbOutGivingLogService dbOutGivingLogService,
+                                          PipelineReferenceFinder pipelineReferenceFinder) {
         this.outGivingWhitelistService = outGivingWhitelistService;
         this.outGivingServer = outGivingServer;
         this.projectInfoCacheService = projectInfoCacheService;
         this.buildService = buildService;
         this.dbOutGivingLogService = dbOutGivingLogService;
+        this.pipelineReferenceFinder = pipelineReferenceFinder;
     }
 
     /**
@@ -121,6 +126,8 @@ public class OutGivingProjectEditController extends BaseServerController {
         // 判断构建
         boolean releaseMethod = buildService.checkReleaseMethod(id, request, BuildReleaseMethod.Outgiving);
         Assert.state(!releaseMethod, I18nMessageUtil.get("i18n.distribution_with_build_items_message.45f5"));
+        // 流水线发布目标（method=节点分发）
+        pipelineReferenceFinder.assertNotReferenced(PipelineReferenceKind.OUTGIVING, id, request);
         //
         Assert.state(outGivingModel.outGivingProject(), I18nMessageUtil.get("i18n.project_is_not_node_distribution_project_cannot_delete.2a5a"));
 
@@ -343,7 +350,8 @@ public class OutGivingProjectEditController extends BaseServerController {
         List<Tuple> tuples = new ArrayList<>();
 
         for (String nodeId : nodeIds) {
-            NodeModel nodeModel = nodeService.getByKey(nodeId);
+            // 按当前工作空间校验节点归属，避免把其它工作空间的节点加入分发
+            NodeModel nodeModel = nodeService.getByKey(nodeId, request);
             Assert.notNull(nodeModel, I18nMessageUtil.get("i18n.node_not_exist.760e"));
             //String add = getParameter("add_" + nodeModel.getId());
 //			if (!nodeModel.getId().equals(add)) {

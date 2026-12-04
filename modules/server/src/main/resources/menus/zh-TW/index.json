@@ -14,6 +14,10 @@
         "id": "nodeList"
       },
       {
+        "title": "SSH 專案",
+        "id": "sshProjectList"
+      },
+      {
         "title": "專案列表",
         "id": "projectSearch"
       },
@@ -52,6 +56,10 @@
       {
         "id": "buildHistory",
         "title": "構建歷史"
+      },
+      {
+        "id": "pipelineList",
+        "title": "管線"
       }
     ]
   },
@@ -65,12 +73,20 @@
         "id": "sshList"
       },
       {
+        "title": "SSH 隧道",
+        "id": "sshTunnelList"
+      },
+      {
         "title": "命令管理",
         "id": "commandList"
       },
       {
         "title": "命令執行記錄",
         "id": "commandLogList"
+      },
+      {
+        "title": "會話回看",
+        "id": "sshSessionList"
       }
     ]
   },
@@ -165,7 +181,8 @@
       },
       {
         "id": "netTools",
-        "title": "網路工具"
+        "title": "網路工具",
+        "role": "system"
       },
       {
         "id": "cronTools",

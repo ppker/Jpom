@@ -1,3 +1,14 @@
+<!--
+
+    Copyright (c) 2019 Of Him Code Technology Studio
+    Jpom is licensed under Mulan PSL v2.
+    You can use this software according to the terms and conditions of the Mulan PSL v2.
+    You may obtain a copy of Mulan PSL v2 at:
+    			http://license.coscl.org.cn/MulanPSL2
+    THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+    See the Mulan PSL v2 for more details.
+
+-->
 <template>
   <div>
     <template v-if="inputData.indexOf(refTag) === -1 && type == 'password'">
@@ -21,10 +32,13 @@
               v-model:value="selectData"
               :placeholder="$t('i18n_3a1052ccfc')"
               style="width: 120px"
+              :title="selectData || ''"
+              :dropdown-match-select-width="false"
+              :dropdown-style="{ minWidth: '280px', maxWidth: '520px' }"
               @change="selectChange"
             >
               <a-select-option value="">{{ $t('i18n_e76e6a13dd') }}</a-select-option>
-              <a-select-option v-for="item in envList" :key="item.id" :value="item.name"
+              <a-select-option v-for="item in envList" :key="item.id" :value="item.name" :title="item.name"
                 >{{ item.name }}
               </a-select-option>
             </a-select>
@@ -48,10 +62,13 @@
               v-model:value="selectData"
               :placeholder="$t('i18n_3a1052ccfc')"
               style="width: 120px"
+              :title="selectData || ''"
+              :dropdown-match-select-width="false"
+              :dropdown-style="{ minWidth: '280px', maxWidth: '520px' }"
               @change="selectChange"
             >
               <a-select-option value="">{{ $t('i18n_3a1052ccfc') }}</a-select-option>
-              <a-select-option v-for="item in envList" :key="item.id" :value="item.name"
+              <a-select-option v-for="item in envList" :key="item.id" :value="item.name" :title="item.name"
                 >{{ item.name }}
               </a-select-option>
             </a-select>

@@ -36,9 +36,14 @@
         简而轻的低侵入式在线构建、自动部署、日常运维、项目监控软件
     </description>
     <inceptionYear>2017</inceptionYear>
-    <version>2.11.12</version>
+    <version>2.11.16</version>
     <url>https://gitee.com/dromara/Jpom</url>
     <properties>
+        <!-- 安全（#116）：Spring Framework 5.3.x 已 EOL，5.3.40+ 未在 Maven Central 公开发布（5.3.x 最后公开版为 5.3.39），
+             无法通过版本覆盖修复 CVE-2024-38816 等；彻底修复需 Spring Boot 3.x + JDK17 破坏性迁移。
+             该 CVE 触发条件为 WebMvc.fn/WebFlux.fn 的 RouterFunctions + FileSystemResource 静态资源，
+             Jpom 未使用 RouterFunction 且运行在 Tomcat 上（官方公告说明 Tomcat/Jetty 下请求会被拒绝）。
+             详见 .tmp/reports/dependency-security.md -->
         <spring-framework.version>5.3.39</spring-framework.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>1.8</java.version>
@@ -50,12 +55,24 @@
         <maven.test.skip>true</maven.test.skip>
         <!--        <maven.javadoc.skip>true</maven.javadoc.skip>-->
         <hutool.version>5.8.34</hutool.version>
-        <fastjson2.version>2.0.53</fastjson2.version>
-        <fastjson-version>2.0.53</fastjson-version>
+        <!-- 安全：fastjson2 ≤2.0.62 存在 AutoType 哈希碰撞绕过导致的远程代码执行（QVD-2026-45876，默认未开启
+             SupportAutoType 也可触发；Jpom 的 openapi 批量接口在鉴权前会用 fastjson2 解析不可信请求体）。
+             官方修复版本为 2.0.63，2.0.65 又修复了需开启 SupportAutoType 时才可触达的 AutoType 授权绕过；
+             此处升级到 2.0.66（class 文件主版本 52，兼容 Java 8）。com.alibaba:fastjson（fastjson1 兼容包）
+             必须与 fastjson2 核心同版本，否则会被根 pom dependencyManagement 钉回旧核心版本造成混版。
+             详见 .tmp/reports/fastjson-security.md -->
+        <fastjson2.version>2.0.66</fastjson2.version>
+        <fastjson-version>2.0.66</fastjson-version>
         <jna-version>5.14.0</jna-version>
         <mwiede.jsch-version>0.2.18</mwiede.jsch-version>
         <oshi.version>6.4.13</oshi.version>
-        <tomcat.version>9.0.99</tomcat.version>
+        <tomcat.version>9.0.123</tomcat.version>
+        <!-- 安全：Spring Boot 2.7.18 依赖管理默认 commons-lang3 3.12.0，升级到同线修复 CVE-2025-48924 的 3.18.0（Java 8 兼容） -->
+        <commons-lang3.version>3.18.0</commons-lang3.version>
+        <!-- 安全：JGit 5.13.x 同线补丁，修复 CVE-2025-4949（XXE），5.13.x 最后公开版为 5.13.5 -->
+        <jgit.version>5.13.5.202508271544-r</jgit.version>
+        <!-- 安全：BouncyCastle jdk18on（Java 8+）同线升级，修复 bcprov/bcpkix 多个 CVE（CVE-2026-13506 等） -->
+        <bouncycastle.version>1.86</bouncycastle.version>
         <yaml.version>2.2</yaml.version>
         <!--  h2 不能直接升级 The write format 2 is smaller than the supported format 3-->
         <h2.version>2.1.214</h2.version>
@@ -109,7 +126,33 @@
             <dependency>
                 <groupId>org.bouncycastle</groupId>
                 <artifactId>bcprov-jdk18on</artifactId>
-                <version>1.78</version>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+
+            <!-- 与 bcprov-jdk18on 对齐，docker-java-core 传递引入的 bcpkix-jdk18on:1.76 命中 CVE-2025-8916/CVE-2026-5588 -->
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcpkix-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcutil-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+
+            <!-- JGit（git-clone 插件传递引入）：5.13.3 命中 CVE-2025-4949，同线升级到 5.13.5 -->
+            <dependency>
+                <groupId>org.eclipse.jgit</groupId>
+                <artifactId>org.eclipse.jgit</artifactId>
+                <version>${jgit.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>org.eclipse.jgit</groupId>
+                <artifactId>org.eclipse.jgit.ssh.jsch</artifactId>
+                <version>${jgit.version}</version>
             </dependency>
 
             <dependency>
@@ -176,17 +219,24 @@
                 <groupId>com.mycila</groupId>
                 <artifactId>license-maven-plugin</artifactId>
                 <version>4.3</version>
-                <executions>
-                    <execution>
-                        <phase>generate-sources</phase>
-                        <goals>
-                            <goal>remove</goal>
-                            <goal>format</goal>
-                        </goals>
-                    </execution>
-                </executions>
+                <!--
+                  版权头唯一真源是 HEADER.txt，全仓只有一种写法：
+                    - C 系（java/ts/js/less/sql/c）      -> /* * */  （SLASHSTAR_STYLE）
+                    - Go（go）                            -> // 行注释（DOUBLESLASH_STYLE）
+                      Go 的 //go:build 约束要求其前面只允许空行和其他行注释，块注释会使其失效，故不能用 SLASHSTAR。
+                    - 标记语言（vue/html/svg/xml）        -> 尖括号感叹号注释（XML_STYLE）
+                    - 脚本与配置（sh/yml/yaml/py）        -> #         （SCRIPT_STYLE）
+                    - Windows 批处理（bat）               -> REM       （BATCH）
+                  不绑定生命周期：header 不再由 generate-sources 自动改写。
+                    - 本地补齐/重排：mvn -N license:format
+                    - CI 校验：      mvn -N license:check（strictCheck，缺头即失败）
+                  原因：旧的 remove+format 组合会（1）删不掉异格式的旧 header 从而叠成两份，
+                  （2）把 header 后面的注释行当 header 一起删掉，（3）在每次构建时静默改写工作区文件。
+                -->
                 <configuration>
                     <quiet>true</quiet>
+                    <!-- 关闭内置排除表：其中 **/node/** 会跳过本项目所有 node 业务目录，详见下方 excludes 注释 -->
+                    <useDefaultExcludes>false</useDefaultExcludes>
                     <licenseSets>
                         <licenseSet>
                             <!--HEADER文件-->
@@ -194,20 +244,186 @@
                             <includes>
                                 <!--取消默认排除-->
                                 <include>**</include>
-                                <include>web-vue/index.html</include>
-                                <include>**/dist/index.html</include>
                             </includes>
-                            <!--排除文件-->
+                            <!--
+                              内置排除表（useDefaultExcludes）里含有 **/node/**，会把本项目所有名为 node 的
+                              业务目录（节点管理的 controller/service/model/pages）整体跳过，使这些源码永远没有
+                              版权头。因此关闭内置表，把除 **/node/** 之外的全部条目在下面原样列出，再补充
+                              本仓库特有的文本文件和构建产物。
+                            -->
                             <excludes>
-                                <!-- https://github.com/mathieucarbou/license-maven-plugin/blob/master/license-maven-plugin/src/main/java/com/mycila/maven/plugin/license/Default.java-->
-                                <exclude>docs/**</exclude>
-                                <!-- <exclude>web-vue/src/**</exclude>-->
-                                <!-- <exclude>web-vue2/**</exclude>-->
-                                <!-- <exclude>**/*.yml</exclude>-->
+                                <!-- 版本控制与 IDE 元数据 -->
+                                <exclude>**/*~</exclude>
+                                <exclude>**/#*#</exclude>
+                                <exclude>**/.#*</exclude>
+                                <exclude>**/%*%</exclude>
+                                <exclude>**/._*</exclude>
+                                <exclude>**/.repository/**</exclude>
+                                <exclude>**/*.lck</exclude>
+                                <exclude>**/CVS</exclude>
+                                <exclude>**/CVS/**</exclude>
+                                <exclude>**/.cvsignore</exclude>
+                                <exclude>**/RCS</exclude>
+                                <exclude>**/RCS/**</exclude>
+                                <exclude>**/SCCS</exclude>
+                                <exclude>**/SCCS/**</exclude>
+                                <exclude>**/vssver.scc</exclude>
+                                <exclude>**/.svn</exclude>
+                                <exclude>**/.svn/**</exclude>
+                                <exclude>**/.arch-ids</exclude>
+                                <exclude>**/.arch-ids/**</exclude>
+                                <exclude>**/.bzr</exclude>
+                                <exclude>**/.bzr/**</exclude>
+                                <exclude>**/.MySCMServerInfo</exclude>
+                                <exclude>**/.DS_Store</exclude>
+                                <exclude>**/.metadata</exclude>
+                                <exclude>**/.metadata/**</exclude>
+                                <exclude>**/.hg</exclude>
+                                <exclude>**/.hg/**</exclude>
+                                <exclude>**/.hgignore</exclude>
+                                <exclude>**/.git</exclude>
+                                <exclude>**/.git/**</exclude>
+                                <exclude>**/.gitattributes</exclude>
+                                <exclude>**/.gitignore</exclude>
+                                <exclude>**/.gitkeep</exclude>
+                                <exclude>**/.gitmodules</exclude>
+                                <exclude>**/.github</exclude>
+                                <exclude>**/.github/**</exclude>
+                                <exclude>**/BitKeeper</exclude>
+                                <exclude>**/BitKeeper/**</exclude>
+                                <exclude>**/ChangeSet</exclude>
+                                <exclude>**/ChangeSet/**</exclude>
+                                <exclude>**/_darcs</exclude>
+                                <exclude>**/_darcs/**</exclude>
+                                <exclude>**/.darcsrepo</exclude>
+                                <exclude>**/.darcsrepo/**</exclude>
+                                <exclude>**/-darcs-backup*</exclude>
+                                <exclude>**/.darcs-temp-mail</exclude>
+                                <exclude>**/.classpath</exclude>
+                                <exclude>**/.project</exclude>
+                                <exclude>**/.settings/**</exclude>
+                                <exclude>**/*.iml</exclude>
+                                <exclude>**/*.ipr</exclude>
+                                <exclude>**/*.iws</exclude>
+                                <exclude>**/.idea/**</exclude>
+                                <exclude>**/nb-configuration.xml</exclude>
+                                <exclude>**/.factorypath</exclude>
+                                <!-- 构建产物与工具链 -->
+                                <exclude>**/target/**</exclude>
+                                <exclude>**/test-output/**</exclude>
+                                <exclude>**/release.properties</exclude>
+                                <exclude>**/dependency-reduced-pom.xml</exclude>
+                                <exclude>**/release-pom.xml</exclude>
+                                <exclude>**/pom.xml.releaseBackup</exclude>
+                                <exclude>**/pom.xml.versionsBackup</exclude>
+                                <exclude>**/node_modules/**</exclude>
+                                <exclude>**/cobertura.ser</exclude>
+                                <exclude>**/.clover/**</exclude>
+                                <exclude>**/jacoco.exec</exclude>
+                                <exclude>**/MANIFEST.MF</exclude>
+                                <exclude>**/jvm.config</exclude>
+                                <exclude>**/maven.config</exclude>
+                                <exclude>**/gradlew</exclude>
+                                <exclude>**/gradlew.bat</exclude>
+                                <exclude>**/gradle-wrapper.properties</exclude>
+                                <exclude>**/mvnw</exclude>
+                                <exclude>**/mvnw.cmd</exclude>
+                                <exclude>**/maven-wrapper.properties</exclude>
+                                <exclude>**/MavenWrapperDownloader.java</exclude>
+                                <exclude>**/unlicensed/**</exclude>
+                                <exclude>**/META-INF/services/**</exclude>
+                                <exclude>**/.travis.yml</exclude>
+                                <exclude>**/.appveyor.yml</exclude>
+                                <exclude>**/appveyor.yml</exclude>
+                                <exclude>**/.circleci</exclude>
+                                <exclude>**/.circleci/**</exclude>
+                                <exclude>**/.build.yml</exclude>
+                                <!-- 许可证与二进制/资源 -->
+                                <exclude>**/LICENSE</exclude>
+                                <exclude>**/LICENSE_HEADER</exclude>
+                                <exclude>**/*.jpg</exclude>
+                                <exclude>**/*.png</exclude>
+                                <exclude>**/*.gif</exclude>
+                                <exclude>**/*.ico</exclude>
+                                <exclude>**/*.bmp</exclude>
+                                <exclude>**/*.tiff</exclude>
+                                <exclude>**/*.tif</exclude>
+                                <exclude>**/*.cr2</exclude>
+                                <exclude>**/*.xcf</exclude>
+                                <exclude>**/*.class</exclude>
+                                <exclude>**/*.exe</exclude>
+                                <exclude>**/*.dll</exclude>
+                                <exclude>**/*.so</exclude>
+                                <exclude>**/*.md5</exclude>
+                                <exclude>**/*.sha1</exclude>
+                                <exclude>**/*.sha256</exclude>
+                                <exclude>**/*.sha512</exclude>
+                                <exclude>**/*.asc</exclude>
+                                <exclude>**/*.cer</exclude>
+                                <exclude>**/*.der</exclude>
+                                <exclude>**/*.jks</exclude>
+                                <exclude>**/*.keytab</exclude>
+                                <exclude>**/*.lic</exclude>
+                                <exclude>**/*.p12</exclude>
+                                <exclude>**/*.pub</exclude>
+                                <exclude>**/*.ear</exclude>
+                                <exclude>**/*.jar</exclude>
+                                <exclude>**/*.war</exclude>
+                                <exclude>**/*.zip</exclude>
+                                <exclude>**/*.rar</exclude>
+                                <exclude>**/*.tar</exclude>
+                                <exclude>**/*.tar.gz</exclude>
+                                <exclude>**/*.tar.bz2</exclude>
+                                <exclude>**/*.tar.bz3</exclude>
+                                <exclude>**/*.tar.xz</exclude>
+                                <exclude>**/*.gz</exclude>
+                                <exclude>**/*.7z</exclude>
+                                <exclude>**/*.swf</exclude>
+                                <exclude>**/*.svg</exclude>
+                                <exclude>**/*.eot</exclude>
+                                <exclude>**/*.otf</exclude>
+                                <exclude>**/*.ttf</exclude>
+                                <exclude>**/*.woff</exclude>
+                                <exclude>**/*.woff2</exclude>
+                                <exclude>**/*.log</exclude>
+                                <exclude>**/*.xls</exclude>
+                                <exclude>**/*.xlsx</exclude>
+                                <exclude>**/*.doc</exclude>
+                                <exclude>**/*.docx</exclude>
+                                <exclude>**/*.ppt</exclude>
+                                <exclude>**/*.pptx</exclude>
+                                <exclude>**/*.odt</exclude>
+                                <exclude>**/*.ods</exclude>
+                                <exclude>**/*.pdf</exclude>
+                                <exclude>**/*.st</exclude>
+                                <exclude>**/*.stg</exclude>
+                                <!-- 不能或不该加注释的文本文件 -->
                                 <exclude>**/*.md</exclude>
-                                <exclude>**/i18n/*.properties</exclude>
                                 <exclude>**/*.txt</exclude>
-                                <exclude>**/dist/assets/**</exclude>
+                                <exclude>**/*.properties</exclude>
+                                <exclude>**/*.json</exclude>
+                                <exclude>**/*.lock</exclude>
+                                <exclude>**/*.sum</exclude>
+                                <exclude>**/*.mod</exclude>
+                                <exclude>**/*.csv</exclude>
+                                <!-- 本仓库的构建产物（每次构建重新生成，加头只会让工作区反复变脏） -->
+                                <exclude>**/dist/**</exclude>
+                                <exclude>**/.cache/**</exclude>
+                                <exclude>web-vue/stats.html</exclude>
+                                <!--
+                                  Node CLI 入口：#!/usr/bin/env node 必须留在第一行（npm bin），
+                                  插件会把头插到文件最顶，因此该文件不在扫描范围，头部手工维护，
+                                  内容与 HEADER.txt 保持一致。
+                                -->
+                                <exclude>mcp-server/src/index.ts</exclude>
+                                <!--
+                                  unplugin-auto-import / unplugin-vue-components 每次 npm run build 重写的声明文件，
+                                  生成即覆盖（首行固定 /* eslint-disable */），手工加头每次构建都会丢。
+                                -->
+                                <exclude>web-vue/src/d.ts/auto-import.d.ts</exclude>
+                                <exclude>web-vue/src/d.ts/auto-global-import.d.ts</exclude>
+                                <exclude>web-vue/src/d.ts/components.d.ts</exclude>
+                                <exclude>docs/**</exclude>
                             </excludes>
                         </licenseSet>
                     </licenseSets>
@@ -215,6 +431,22 @@
                     <strictCheck>true</strictCheck>
                     <mapping>
                         <java>SLASHSTAR_STYLE</java>
+                        <ts>SLASHSTAR_STYLE</ts>
+                        <js>SLASHSTAR_STYLE</js>
+                        <cjs>SLASHSTAR_STYLE</cjs>
+                        <less>SLASHSTAR_STYLE</less>
+                        <sql>SLASHSTAR_STYLE</sql>
+                        <c>SLASHSTAR_STYLE</c>
+                        <h>SLASHSTAR_STYLE</h>
+                        <go>DOUBLESLASH_STYLE</go>
+                        <vue>XML_STYLE</vue>
+                        <html>XML_STYLE</html>
+                        <xml>XML_STYLE</xml>
+                        <sh>SCRIPT_STYLE</sh>
+                        <yml>SCRIPT_STYLE</yml>
+                        <yaml>SCRIPT_STYLE</yaml>
+                        <py>SCRIPT_STYLE</py>
+                        <bat>BATCH</bat>
                     </mapping>
                 </configuration>
             </plugin>

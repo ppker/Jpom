@@ -1,16 +1,25 @@
-///
-/// Copyright (c) 2019 Of Him Code Technology Studio
-/// Jpom is licensed under Mulan PSL v2.
-/// You can use this software according to the terms and conditions of the Mulan PSL v2.
-/// You may obtain a copy of Mulan PSL v2 at:
-/// 			http://license.coscl.org.cn/MulanPSL2
-/// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-/// See the Mulan PSL v2 for more details.
-///
+/*
+ * Copyright (c) 2019 Of Him Code Technology Studio
+ * Jpom is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * 			http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
 
 import { t } from '@/i18n'
 import axios from './config'
 import { loadRouterBase } from './config'
+
+/**
+ * 支持「版本快照 / 快速回滚」的发布方式（与服务端 BuildVersionService#supportsSnapshot 同一组码值）
+ * <p>
+ * 1 = 节点分发、2 = 项目、7 = SSH 项目；其余发布方式（SSH / 本地命令 / Docker 镜像 / FTP / 文件中心）
+ * 是把产物直接推到任意目标，没有版本落点，前端据此禁用开关与回滚入口。
+ * </p>
+ */
+export const VERSION_SNAPSHOT_RELEASE_METHODS = [1, 2, 7]
 
 /**
  * 构建列表
@@ -117,12 +126,35 @@ export function editBuild(params) {
     buildMode: params.buildMode,
     aliasCode: params.aliasCode,
     resultKeepDay: params.resultKeepDay,
-    buildEnvParameter: params.buildEnvParameter
+    buildEnvParameter: params.buildEnvParameter,
+    // 构建节点：空表示 Server 本机构建（老行为），新增字段，老服务端忽略此参数
+    buildNodeId: params.buildNodeId || ''
   }
   return axios({
     url: '/build/edit',
     method: 'post',
     data
+  })
+}
+
+/**
+ * 可作为构建节点的节点列表（当前工作空间 + GLOBAL）
+ *
+ * 后端未就绪/接口不可用时由调用方降级为「本机（Server）」，因此这里带上 tip: no，
+ * 避免每次打开构建编辑页都弹一次接口错误提示。
+ *
+ * @returns {Promise<IResponse<Array<{
+ *  id: string, name: string, machineId: string, engine: string,
+ *  online: boolean, buildEnabled: number, buildMaxConcurrency: number
+ * }>>>}
+ */
+export function getBuildNodeList() {
+  return axios({
+    url: '/build/node/list',
+    method: 'get',
+    headers: {
+      tip: 'no'
+    }
   })
 }
 
@@ -286,6 +318,35 @@ export function rollback(logId) {
 }
 
 /**
+ * 查询构建历史在节点的版本快照
+ * @param {
+ *  logId: 构建历史 ID
+ * } params
+ */
+export function getBuildVersionList(params) {
+  return axios({
+    url: '/build/manage/version-list',
+    method: 'post',
+    data: params
+  })
+}
+
+/**
+ * 快速回滚（切换节点本地版本，不重新传输产物）
+ * @param {
+ *  logId: 构建历史 ID
+ *  restart: 切换后是否重启项目
+ * } params
+ */
+export function rollbackBuildVersion(params) {
+  return axios({
+    url: '/build/manage/rollback-version',
+    method: 'post',
+    data: params
+  })
+}
+
+/**
  * 删除构建历史记录
  * @param {*} logId
  */
@@ -315,7 +376,9 @@ export const statusMap = {
   7: t('i18n_b4fc1ac02c'),
   8: t('i18n_979b7d10b0'),
   9: t('i18n_81afd9e713'),
-  10: t('i18n_8160b4be4e')
+  10: t('i18n_8160b4be4e'),
+  // 取消中（2.11.16 追加）：已受理取消、等待进程树退出，必须与「已取消」区分展示
+  11: t('i18n_2c7b0a61f3')
 }
 export const statusColor = {
   1: 'orange',
@@ -327,7 +390,8 @@ export const statusColor = {
   7: '',
   8: 'blue',
   9: 'orange',
-  10: 'red'
+  10: 'red',
+  11: 'blue'
 }
 
 export const releaseMethodMap = {
@@ -336,7 +400,11 @@ export const releaseMethodMap = {
   2: t('i18n_31ecc0e65b'),
   3: 'SSH',
   4: t('i18n_b71a7e6aab'),
-  5: t('i18n_9136e1859a')
+  5: t('i18n_9136e1859a'),
+  6: 'FTP',
+  7: t('i18n_8215da30b4'),
+  // 8 = 文件中心（产物存入 系统管理 → 文件中心，不落到节点/项目）
+  8: t('i18n_pipeline_target_file_storage')
 }
 
 export const triggerBuildTypeMap = {
@@ -348,5 +416,34 @@ export const triggerBuildTypeMap = {
 
 export const buildModeMap = {
   0: t('i18n_69c3b873c1'),
-  1: t('i18n_685e5de706')
+  1: t('i18n_685e5de706'),
+  2: t('i18n_c6f399f36c')
+}
+
+/**
+ * 容器构建依赖插件（uses: java/maven/node/go/gradle/python3）当前可下载的版本
+ *
+ * 服务端有界并行抓取各插件的版本目录（总预算 10s），单个插件超时降级为内置推荐版本并标记 degraded。
+ *
+ * @param params { plugin?: string, refresh?: boolean } 不传 plugin 返回全部插件；
+ *  refresh=true 时要求服务端清空元数据与版本缓存后重新读取 sources.json（含外部配置）
+ */
+export function getDockerPluginVersions(params) {
+  return axios({
+    url: '/build/docker/plugin-versions',
+    method: 'get',
+    params
+  })
+}
+
+/**
+ * 实时探测某个插件版本在各个镜像源的可用性
+ * @param params { plugin: string, version: string }
+ */
+export function probeDockerPluginVersion(params) {
+  return axios({
+    url: '/build/docker/plugin-version-probe',
+    method: 'get',
+    params
+  })
 }
